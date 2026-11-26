@@ -630,6 +630,7 @@ async def save_store_to_postgres() -> bool:
 
 def _merge_active_shifts(existing_shifts: dict, incoming_shifts: dict) -> dict:
     today_str = datetime.now().strftime("%b %d, %Y")
+    today_iso = datetime.now().strftime("%Y-%m-%d")
     now_ts = time.time() * 1000
     if not isinstance(existing_shifts, dict):
         existing_shifts = {}
@@ -639,28 +640,33 @@ def _merge_active_shifts(existing_shifts: dict, incoming_shifts: dict) -> dict:
     merged = dict(existing_shifts)
     for emp_code, shift in incoming_shifts.items():
         if isinstance(shift, dict):
+            shift_state = str(shift.get("shiftState") or "")
             shift_date = str(shift.get("date") or "")
             shift_ts = float(shift.get("checkInTimestamp") or 0)
             is_recent = shift_ts > 0 and (now_ts - shift_ts < 24 * 3600 * 1000)
-            is_today = (shift_date == today_str) or (today_str in shift_date) or is_recent
+            is_active = shift_state in ("ACTIVE", "ON_BREAK")
+            is_today = (shift_date == today_str) or (today_str in shift_date) or (shift_date == today_iso) or is_recent or is_active
 
             if is_today:
                 existing = merged.get(emp_code)
                 if existing and isinstance(existing, dict):
                     existing_ts = float(existing.get("checkInTimestamp") or 0)
-                    if shift_ts >= existing_ts:
+                    existing_state = str(existing.get("shiftState") or "")
+                    if shift_ts >= existing_ts or (is_active and existing_state not in ("ACTIVE", "ON_BREAK")):
                         merged[emp_code] = shift
                 else:
                     merged[emp_code] = shift
 
-    # Keep shifts that belong to today or were checked in within 24 hours
+    # Keep shifts that belong to today, are recent, or are currently ACTIVE / ON_BREAK
     cleaned = {}
     for emp_code, shift in merged.items():
         if isinstance(shift, dict):
+            shift_state = str(shift.get("shiftState") or "")
             shift_date = str(shift.get("date") or "")
             shift_ts = float(shift.get("checkInTimestamp") or 0)
             is_recent = shift_ts > 0 and (now_ts - shift_ts < 24 * 3600 * 1000)
-            is_today = (shift_date == today_str) or (today_str in shift_date) or is_recent
+            is_active = shift_state in ("ACTIVE", "ON_BREAK")
+            is_today = (shift_date == today_str) or (today_str in shift_date) or (shift_date == today_iso) or is_recent or is_active
             if is_today:
                 cleaned[emp_code] = shift
     return cleaned
@@ -686,7 +692,7 @@ def _reconcile_active_shifts_and_attendance(data: Dict[str, Any]) -> None:
     att_map = {}
     for idx, a in enumerate(attendance):
         if isinstance(a, dict):
-            c = str(a.get("employeeCode") or "").strip().lower()
+            c = str(a.get("employeeCode") or a.get("employeeId") or "").strip().lower()
             d = str(a.get("date") or "").strip()
             if c and d:
                 att_map[(c, d)] = idx
@@ -724,14 +730,15 @@ def _reconcile_active_shifts_and_attendance(data: Dict[str, Any]) -> None:
                 att_map[key] = len(attendance) - 1
 
     # 2. From attendance to activeShifts
+    today_iso = datetime.now().strftime("%Y-%m-%d")
     for a in attendance:
         if isinstance(a, dict):
             status = a.get("status")
             checkout = str(a.get("checkOut") or "").strip()
             date_val = str(a.get("date") or "").strip()
-            is_today = (date_val == today_str) or (today_str in date_val)
+            is_today = (date_val == today_str) or (today_str in date_val) or (date_val == today_iso)
             if is_today and status in ("Present", "On Break") and (not checkout or checkout in ("—", "-")):
-                code = str(a.get("employeeCode") or "").strip()
+                code = str(a.get("employeeCode") or a.get("employeeId") or "").strip()
                 if code and code not in active_shifts:
                     active_shifts[code] = {
                         "employeeCode": code,

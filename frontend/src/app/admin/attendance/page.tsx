@@ -99,7 +99,7 @@ export default function AdminAttendanceRegisterPage() {
 
         const matchingAtts = atts.filter((a: any) => {
           if (!a) return false;
-          const aCode = (a.employeeCode || "").trim().toLowerCase();
+          const aCode = (a.employeeCode || a.employeeId || "").trim().toLowerCase();
           const aName = (a.employeeName || "").trim().toLowerCase();
           const empCodeMatch = aCode === empCodeTrim;
           const empNameMatch = aName === empNameTrim;

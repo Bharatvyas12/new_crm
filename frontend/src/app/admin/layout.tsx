@@ -135,7 +135,12 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     if (typeof window !== "undefined") {
       const unlocked = sessionStorage.getItem("wcrm_admin_unlocked") === "true";
       setIsAdminUnlocked(unlocked);
-      import("@/lib/syncEngine").then((mod) => mod.initCloudSync());
+      import("@/lib/syncEngine").then((mod) => {
+        mod.initCloudSync();
+        if (unlocked) {
+          mod.pullStoreFromCloud(true);
+        }
+      });
     }
   }, []);
 
@@ -159,6 +164,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     ) {
       sessionStorage.setItem("wcrm_admin_unlocked", "true");
       setIsAdminUnlocked(true);
+      import("@/lib/syncEngine").then((mod) => mod.pullStoreFromCloud(true));
       login({
         id: adminEmp?.id || "1",
         email: adminEmp?.email || "admin@crm.com",

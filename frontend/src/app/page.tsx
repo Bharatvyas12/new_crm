@@ -60,7 +60,24 @@ export default function LoginPage() {
           const mergedEmps = Array.from(mergedMap.values());
           payload.data.employees = mergedEmps;
 
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(payload.data));
+          const currentStore = getCRMStore();
+          const mergedStore = {
+            ...payload.data,
+            activeShifts: {
+              ...(payload.data.activeShifts || {}),
+              ...(currentStore.activeShifts || {}),
+            },
+            leaves: [
+              ...(currentStore.leaves || []),
+              ...(payload.data.leaves || []).filter((l: any) => !(currentStore.leaves || []).some((cl: any) => cl.id === l.id))
+            ],
+            advances: [
+              ...(currentStore.advances || []),
+              ...(payload.data.advances || []).filter((a: any) => !(currentStore.advances || []).some((ca: any) => ca.id === a.id))
+            ],
+            employees: mergedEmps,
+          };
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(mergedStore));
           if (payload.version) {
             localStorage.setItem("wcrm_store_version_v5", String(payload.version));
           }

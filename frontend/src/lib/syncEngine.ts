@@ -12,15 +12,20 @@ let pollingTimer: NodeJS.Timeout | null = null;
 let lastKnownUpdatedAt = "";
 let isCloudOnline = true;
 
+const DIRECT_RENDER_URL = "https://new-crm-c339.onrender.com/api/v1";
+
 export const getApiBaseUrl = (): string => {
-  // When running locally in development, route to local FastAPI backend to prevent test orders from notifying real employees
+  // When running locally in development, route to local FastAPI backend
   if (typeof window !== "undefined") {
     const host = window.location.hostname;
     if (host === "localhost" || host === "127.0.0.1") {
       return process.env.NEXT_PUBLIC_LOCAL_API_URL || "http://localhost:8000/api/v1";
     }
+    // In production on Vercel or any deployed domain, use same-origin relative path "/api/v1".
+    // Next.js rewrites proxy this directly to Render, bypassing mobile ISP DNS blocks & CORS preflights.
+    return "/api/v1";
   }
-  return process.env.NEXT_PUBLIC_API_URL || "https://new-crm-c339.onrender.com/api/v1";
+  return process.env.NEXT_PUBLIC_API_URL || DIRECT_RENDER_URL;
 };
 
 export const getCloudOnlineStatus = () => isCloudOnline;
@@ -89,7 +94,7 @@ export const pushStoreToCloud = async (
     const currentVersion = getLocalStoreVersion();
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 20000);
+    const timeout = setTimeout(() => controller.abort(), 35000);
 
     const localDeletedOrders = (() => {
       try {
@@ -117,21 +122,45 @@ export const pushStoreToCloud = async (
       deletedOrderIds: allDeletedOrders,
     };
 
-    const response = await fetch(`${baseUrl}/sync/store?_t=${Date.now()}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...NO_CACHE_HEADERS,
-      },
-      body: JSON.stringify({
-        data: outgoingData,
-        client_version: currentVersion,
-        client_id: typeof navigator !== "undefined" ? navigator.userAgent.substring(0, 50) : "client",
-        deleted_task_ids: options?.deletedTaskIds,
-        deleted_order_ids: allDeletedOrders,
-      }),
-      signal: controller.signal,
-    });
+    let response: Response;
+    try {
+      response = await fetch(`${baseUrl}/sync/store?_t=${Date.now()}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...NO_CACHE_HEADERS,
+        },
+        body: JSON.stringify({
+          data: outgoingData,
+          client_version: currentVersion,
+          client_id: typeof navigator !== "undefined" ? navigator.userAgent.substring(0, 50) : "client",
+          deleted_task_ids: options?.deletedTaskIds,
+          deleted_order_ids: allDeletedOrders,
+        }),
+        signal: controller.signal,
+      });
+    } catch (primaryErr) {
+      if (baseUrl !== DIRECT_RENDER_URL) {
+        // Fallback to direct Render URL if Vercel proxy rewrite encounters network glitch
+        response = await fetch(`${DIRECT_RENDER_URL}/sync/store?_t=${Date.now()}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...NO_CACHE_HEADERS,
+          },
+          body: JSON.stringify({
+            data: outgoingData,
+            client_version: currentVersion,
+            client_id: typeof navigator !== "undefined" ? navigator.userAgent.substring(0, 50) : "client",
+            deleted_task_ids: options?.deletedTaskIds,
+            deleted_order_ids: allDeletedOrders,
+          }),
+          signal: controller.signal,
+        });
+      } else {
+        throw primaryErr;
+      }
+    }
     clearTimeout(timeout);
 
     if (response.ok) {
@@ -216,13 +245,26 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
       }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 20000);
+    const timeout = setTimeout(() => controller.abort(), 35000);
 
-    const response = await fetch(`${baseUrl}/sync/store?_t=${Date.now()}`, {
-      cache: "no-store",
-      headers: NO_CACHE_HEADERS,
-      signal: controller.signal,
-    });
+    let response: Response;
+    try {
+      response = await fetch(`${baseUrl}/sync/store?_t=${Date.now()}`, {
+        cache: "no-store",
+        headers: NO_CACHE_HEADERS,
+        signal: controller.signal,
+      });
+    } catch (primaryErr) {
+      if (baseUrl !== DIRECT_RENDER_URL) {
+        response = await fetch(`${DIRECT_RENDER_URL}/sync/store?_t=${Date.now()}`, {
+          cache: "no-store",
+          headers: NO_CACHE_HEADERS,
+          signal: controller.signal,
+        });
+      } else {
+        throw primaryErr;
+      }
+    }
     clearTimeout(timeout);
 
     if (response.ok) {
@@ -319,7 +361,8 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
           const sTs = Number(sObj.checkInTimestamp || 0);
           const sDate = String(sObj.date || "");
           const isRecent = sTs > 0 && (nowTs - sTs < 24 * 3600 * 1000);
-          const isToday = sDate === todayStrVal || sDate.includes(todayStrVal) || sDate === todayISOVal || isRecent;
+          const isActive = sObj.shiftState === "ACTIVE" || sObj.shiftState === "ON_BREAK";
+          const isToday = sDate === todayStrVal || sDate.includes(todayStrVal) || sDate === todayISOVal || isRecent || isActive;
           if (isToday) {
             mergedShifts[k] = s;
           }
@@ -333,7 +376,8 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
             const lTs = Number(lObj.checkInTimestamp || 0);
             const lDate = String(lObj.date || "");
             const isRecent = lTs > 0 && (nowTs - lTs < 24 * 3600 * 1000);
-            const isToday = lDate === todayStrVal || lDate.includes(todayStrVal) || lDate === todayISOVal || isRecent;
+            const isActive = lObj.shiftState === "ACTIVE" || lObj.shiftState === "ON_BREAK";
+            const isToday = lDate === todayStrVal || lDate.includes(todayStrVal) || lDate === todayISOVal || isRecent || isActive;
 
             if (isToday) {
               const currentServerShift = mergedShifts[k];
