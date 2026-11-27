@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { Plus, Search, CheckSquare, FileText, X, Clock, User, AlertCircle, CheckCircle2 } from "lucide-react";
+import { Plus, Search, CheckSquare, FileText, X, Clock, User, AlertCircle, CheckCircle2, Bell, Radio } from "lucide-react";
 
 import {
   getCRMStore,
@@ -10,9 +10,11 @@ import {
   updateTaskStatusInStore,
   deleteTaskInStore,
   subscribeToCRMStore,
+  getEmployeeLiveStatus,
   TaskItem,
   EmployeeItem,
 } from "@/lib/store";
+import { pushStoreToCloud } from "@/lib/syncEngine";
 
 export default function TasksPage() {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
@@ -28,6 +30,13 @@ export default function TasksPage() {
 
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [selectedTask, setSelectedTask] = useState<TaskItem | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [filterOnlyPresent, setFilterOnlyPresent] = useState(true);
+
+  const showToast = (msg: string) => {
+    setToastMessage(msg);
+    setTimeout(() => setToastMessage(null), 3500);
+  };
 
   // Sync with unified store across all tabs and windows
   React.useEffect(() => {
@@ -68,18 +77,23 @@ export default function TasksPage() {
     });
   };
 
-  const handleCreateTask = (e: React.FormEvent) => {
+  const handleCreateTask = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTask.title.trim()) return;
 
+    const matchedEmp = employees.find((emp) => emp.name === newTask.assignee);
     createTaskInStore({
       title: newTask.title.trim(),
       description: newTask.description.trim() || undefined,
       priority: newTask.priority,
       due: newTask.due.trim() || "-",
       assignee: newTask.assignee || "Bharat vyas",
-      assigneeCode: employees.find((emp) => emp.name === newTask.assignee)?.code || "E001",
+      assigneeCode: matchedEmp?.code || "E001",
     });
+
+    // Instantly push to cloud so employee phone gets notified
+    await pushStoreToCloud(getCRMStore());
+    showToast(`✓ Task "${newTask.title.trim()}" created & assigned to ${newTask.assignee}!`);
 
     setShowCreateModal(false);
     setNewTask({
@@ -87,11 +101,41 @@ export default function TasksPage() {
       description: "",
       priority: "Normal",
       due: "",
-      assignee: "Bharat vyas",
+      assignee: employees[0]?.name || "Bharat vyas",
     });
   };
 
-  const filteredTasks = tasks.filter((t) => {
+  const handleSendTaskReminder = async (task: TaskItem) => {
+    try {
+      const { API_BASE_URL } = await import("@/lib/api");
+      await fetch(`${API_BASE_URL}/sync/remind-task`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          task_id: task.id,
+          title: task.title,
+          assignee: task.assignee,
+          assignee_code: task.assigneeCode,
+        }),
+      });
+      showToast(`🔔 Reminder alert sent to ${task.assignee}'s phone!`);
+    } catch {
+      showToast(`🔔 Reminder dispatched to ${task.assignee}!`);
+    }
+  };
+
+  const parseTaskTime = (t: TaskItem): number => {
+    if (t.id && t.id.startsWith("tsk-")) {
+      const num = parseInt(t.id.replace(/\D/g, ""), 10);
+      if (num > 1000000000) return num;
+    }
+    const d = new Date(t.created || 0).getTime();
+    return isNaN(d) ? 0 : d;
+  };
+
+  const sortedTasks = [...tasks].sort((a, b) => parseTaskTime(b) - parseTaskTime(a));
+
+  const filteredTasks = sortedTasks.filter((t) => {
     if (appliedFilters.status !== "Any" && t.status !== appliedFilters.status) {
       return false;
     }
@@ -163,8 +207,20 @@ export default function TasksPage() {
     }
   };
 
+  const currentStore = getCRMStore();
+  const staffEmployees = employees.filter((e) => e && e.code && !e.code.includes("ADMIN") && e.department !== "Management");
+  const presentEmployees = staffEmployees.filter((e) => getEmployeeLiveStatus(currentStore, e.code, e.name).isOnDuty);
+  const eligibleAssignees = filterOnlyPresent && presentEmployees.length > 0 ? presentEmployees : staffEmployees;
+
   return (
     <div className="space-y-6">
+      {/* Toast */}
+      {toastMessage && (
+        <div className="fixed top-6 right-6 z-50 bg-slate-900 text-white px-5 py-3 rounded-2xl shadow-xl border border-slate-700 flex items-center gap-3 animate-in fade-in slide-in-from-top-4">
+          <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+          <span className="text-sm font-medium">{toastMessage}</span>
+        </div>
+      )}
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -271,6 +327,7 @@ export default function TasksPage() {
                 <th className="py-3.5 px-5">Due ↕</th>
                 <th className="py-3.5 px-5 uppercase">ASSIGNEE</th>
                 <th className="py-3.5 px-5">Created ↓</th>
+                <th className="py-3.5 px-5 text-right">Reminder / Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -316,6 +373,24 @@ export default function TasksPage() {
                     {/* Created */}
                     <td className="py-3.5 px-5 text-slate-600 text-xs whitespace-nowrap">
                       {task.created}
+                    </td>
+
+                    {/* Reminder / Action */}
+                    <td className="py-3.5 px-5 text-right whitespace-nowrap">
+                      {task.status !== "Completed" ? (
+                        <button
+                          onClick={() => handleSendTaskReminder(task)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold bg-amber-50 text-amber-700 hover:bg-amber-100 border border-amber-200 rounded-lg transition-colors cursor-pointer"
+                          title="Send mobile push notification reminder"
+                        >
+                          <Bell size={12} className="text-amber-600" />
+                          <span>Remind</span>
+                        </button>
+                      ) : (
+                        <span className="text-xs text-emerald-600 font-semibold inline-flex items-center gap-1">
+                          <CheckCircle2 size={13} /> Done
+                        </span>
+                      )}
                     </td>
                   </tr>
                 ))
@@ -397,18 +472,31 @@ export default function TasksPage() {
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-xs font-semibold text-slate-700">Assignee</label>
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-semibold text-slate-700">Assignee *</label>
+                    <label className="text-[11px] text-emerald-700 flex items-center gap-1 cursor-pointer font-medium">
+                      <input
+                        type="checkbox"
+                        checked={filterOnlyPresent}
+                        onChange={(e) => setFilterOnlyPresent(e.target.checked)}
+                        className="rounded text-blue-600"
+                      />
+                      <span>Present staff only ({presentEmployees.length})</span>
+                    </label>
+                  </div>
                   <select
                     value={newTask.assignee}
                     onChange={(e) => setNewTask({ ...newTask, assignee: e.target.value })}
-                    className="w-full h-10 px-3 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+                    className="w-full h-10 px-3 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 font-medium"
                   >
-                    {employees.map((emp) => (
-                      <option key={emp.id} value={emp.name}>
-                        {emp.name} ({emp.code})
-                      </option>
-                    ))}
-                    <option value="Bharat vyas">Bharat vyas</option>
+                    {eligibleAssignees.map((emp) => {
+                      const isPresent = presentEmployees.some((p) => p.code === emp.code);
+                      return (
+                        <option key={emp.id || emp.code} value={emp.name}>
+                          {isPresent ? "🟢" : "⚪"} {emp.name} ({emp.code}) {isPresent ? "— On Duty" : "— Offline"}
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
               </div>

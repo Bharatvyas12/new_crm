@@ -64,19 +64,23 @@ function getDaysInMonthFromStr(monthStr: string): number {
 function computeLivePayrollRecords(store: CRMStoreData, currentMonthStr: string): EmployeeSalaryRecord[] {
   // Operational staff
   const staff = (store.employees || []).filter(
-    (e) => !e.code.includes("ADMIN") && e.department !== "Management"
+    (e) => e && e.code && !e.code.includes("ADMIN") && e.department !== "Management"
   );
 
   const requiredHours = Number(store.settings?.requiredDailyHours) || 10;
   const totalDaysInMonth = getDaysInMonthFromStr(currentMonthStr);
 
   return staff.map((emp) => {
-    const empCode = emp.code.trim().toUpperCase();
+    const empCode = (emp.code || "").trim().toUpperCase();
+    const empName = (emp.name || "").trim().toLowerCase();
 
     // 1. Attendance calculation from store for this employee
-    const empAttendance = (store.attendance || []).filter(
-      (a) => a.employeeCode.trim().toUpperCase() === empCode
-    );
+    const empAttendance = (store.attendance || []).filter((a) => {
+      if (!a) return false;
+      const code = (a.employeeCode || (a as any).employeeId || "").trim().toUpperCase();
+      const name = (a.employeeName || "").trim().toLowerCase();
+      return (empCode && code === empCode) || (empName && name === empName);
+    });
 
     // Calculate worked days:
     // If worked hours >= requiredDailyHours, counts as 1 full day

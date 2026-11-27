@@ -148,16 +148,28 @@ export default function LeavesPage() {
     showToast(`✓ Leave recorded and approved for ${item.employeeName}!`);
   };
 
-  const filteredLeaves = leaves.filter((l) => {
+  const parseLeaveTime = (l: LeaveRequest): number => {
+    if (l.id && l.id.startsWith("lv-")) {
+      const num = parseInt(l.id.replace(/\D/g, ""), 10);
+      if (num > 1000000000) return num;
+    }
+    const d = new Date(l.startDate || l.appliedAt || 0).getTime();
+    return isNaN(d) ? 0 : d;
+  };
+
+  const sortedLeaves = [...leaves].sort((a, b) => parseLeaveTime(b) - parseLeaveTime(a));
+
+  const filteredLeaves = sortedLeaves.filter((l) => {
+    if (!l) return false;
     if (statusFilter !== "ALL" && l.status !== statusFilter) return false;
-    if (deptFilter !== "ALL" && l.department.toLowerCase() !== deptFilter.toLowerCase()) return false;
+    if (deptFilter !== "ALL" && (l.department || "").toLowerCase() !== deptFilter.toLowerCase()) return false;
     if (searchQuery) {
       const q = searchQuery.toLowerCase();
       const match =
-        l.employeeName.toLowerCase().includes(q) ||
-        l.employeeCode.toLowerCase().includes(q) ||
-        l.reason.toLowerCase().includes(q) ||
-        l.department.toLowerCase().includes(q);
+        (l.employeeName || "").toLowerCase().includes(q) ||
+        (l.employeeCode || "").toLowerCase().includes(q) ||
+        (l.reason || "").toLowerCase().includes(q) ||
+        (l.department || "").toLowerCase().includes(q);
       if (!match) return false;
     }
     return true;
@@ -312,11 +324,11 @@ export default function LeavesPage() {
                   <td className="py-3.5 px-5 border-r border-slate-100">
                     <div className="flex items-center gap-3">
                       <div className="w-8 h-8 rounded-full bg-blue-100 text-blue-700 font-bold flex items-center justify-center text-xs shrink-0">
-                        {leave.employeeName.charAt(0)}
+                        {(leave.employeeName || "S").charAt(0)}
                       </div>
                       <div>
-                        <div className="font-semibold text-slate-900">{leave.employeeName}</div>
-                        <div className="text-xs font-mono text-[#1a73e8]">{leave.employeeCode}</div>
+                        <div className="font-semibold text-slate-900">{leave.employeeName || "Employee"}</div>
+                        <div className="text-xs font-mono text-[#1a73e8]">{leave.employeeCode || "—"}</div>
                       </div>
                     </div>
                   </td>
@@ -341,7 +353,7 @@ export default function LeavesPage() {
                       {leave.startDate} {leave.endDate !== leave.startDate ? `➔ ${leave.endDate}` : ""}
                     </div>
                     <div className="text-[11px] text-slate-500 mt-0.5 font-medium">
-                      {leave.days} {leave.days === 1 ? "day" : "days"} ({leave.period.replace("_", " ")})
+                      {leave.days} {leave.days === 1 ? "day" : "days"} ({(leave.period || "FULL_DAY").replace("_", " ")})
                     </div>
                   </td>
 
@@ -353,7 +365,7 @@ export default function LeavesPage() {
                   {/* Balance */}
                   <td className="py-3.5 px-5 border-r border-slate-100">
                     <div className="text-xs font-bold text-emerald-700 font-mono">
-                      {leave.balanceRemaining} / {leave.totalEntitlement} days left
+                      {leave.balanceRemaining ?? 12} / {leave.totalEntitlement ?? 12} days left
                     </div>
                   </td>
 

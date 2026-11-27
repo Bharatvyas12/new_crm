@@ -23,9 +23,18 @@ export default function AdvancesPage() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
 
+  const sortAdvances = (list: AdvanceRequest[]) => {
+    return [...(list || [])].sort((a, b) => {
+      const aTime = a.id?.startsWith("adv-") ? parseInt(a.id.replace(/\D/g, ""), 10) : 0;
+      const bTime = b.id?.startsWith("adv-") ? parseInt(b.id.replace(/\D/g, ""), 10) : 0;
+      if (aTime && bTime) return bTime - aTime;
+      return new Date(b.requestedAt || 0).getTime() - new Date(a.requestedAt || 0).getTime();
+    });
+  };
+
   const loadData = () => {
     const store = getCRMStore();
-    setAdvances(store.advances || []);
+    setAdvances(sortAdvances(store.advances || []));
   };
 
   const syncAdvancesFromCloud = async () => {
@@ -33,7 +42,7 @@ export default function AdvancesPage() {
     try {
       const data = await pullStoreFromCloud(true);
       if (data && Array.isArray(data.advances)) {
-        setAdvances(data.advances);
+        setAdvances(sortAdvances(data.advances));
       } else {
         loadData();
       }
@@ -51,14 +60,14 @@ export default function AdvancesPage() {
 
     // Initial fresh pull on mount
     pullStoreFromCloud(true).then((data) => {
-      if (data && Array.isArray(data.advances)) setAdvances(data.advances);
+      if (data && Array.isArray(data.advances)) setAdvances(sortAdvances(data.advances));
     });
 
     // Auto pull every 3.5s to keep PC in real-time sync with employee mobile phones
     const timer = setInterval(async () => {
       const cloud = await pullStoreFromCloud(true);
       if (cloud && Array.isArray(cloud.advances)) {
-        setAdvances(cloud.advances);
+        setAdvances(sortAdvances(cloud.advances));
       }
     }, 3500);
 

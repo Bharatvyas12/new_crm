@@ -438,6 +438,22 @@ def _merge_item_lists(existing_list: list, incoming_list: list, key_field: str =
             code_num = "".join(filter(str.isdigit, str(it.get("orderCode") or it.get("id") or "")))
             return float(code_num) if code_num else 0.0
         items.sort(key=_get_sort_key, reverse=True)
+    elif any("priority" in it and "due" in it for it in items if isinstance(it, dict)):
+        def _get_task_sort_key(it):
+            if not isinstance(it, dict):
+                return 0.0
+            tid = str(it.get("id") or "")
+            digits = "".join(filter(str.isdigit, tid))
+            return float(digits) if digits else 0.0
+        items.sort(key=_get_task_sort_key, reverse=True)
+    elif any("amount" in it and "mode" in it for it in items if isinstance(it, dict)):
+        def _get_adv_sort_key(it):
+            if not isinstance(it, dict):
+                return 0.0
+            aid = str(it.get("id") or "")
+            digits = "".join(filter(str.isdigit, aid))
+            return float(digits) if digits else 0.0
+        items.sort(key=_get_adv_sort_key, reverse=True)
     return items
 
 
@@ -820,6 +836,25 @@ async def trigger_test_push():
         "registered_subscribers": len(_push_subscriptions),
         "sent_count": sent,
     }
+
+
+class TaskReminderPayload(BaseModel):
+    task_id: Optional[str] = None
+    title: str
+    assignee: Optional[str] = "Staff"
+    assignee_code: Optional[str] = None
+
+
+@router.post("/remind-task")
+async def remind_task_endpoint(payload: TaskReminderPayload):
+    """Sends background Web Push reminder to employee whose task is pending/untouched."""
+    sent = broadcast_web_push(
+        f"⏰ Task Reminder: {payload.title}",
+        f"Assigned to {payload.assignee}. This task is pending your review. Tap to view.",
+        "/app/tasks",
+        target_code=payload.assignee_code
+    )
+    return {"status": "dispatched", "sent_count": sent}
 
 
 

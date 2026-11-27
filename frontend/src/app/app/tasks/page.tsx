@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import Link from "next/link";
 import { motion } from "framer-motion";
 import {
   CheckSquare,
@@ -25,6 +26,7 @@ import {
   submitTaskEvidenceInStore,
   updateTaskStatusInStore,
   subscribeToCRMStore,
+  getEmployeeLiveStatus,
   TaskItem,
 } from "@/lib/store";
 
@@ -58,7 +60,15 @@ export default function EmployeeTasksPage() {
           taskName === "all employees"
         );
       });
-      setTasks(myFilteredTasks);
+
+      const sorted = [...myFilteredTasks].sort((a, b) => {
+        const aTime = a.id?.startsWith("tsk-") ? parseInt(a.id.replace(/\D/g, ""), 10) : 0;
+        const bTime = b.id?.startsWith("tsk-") ? parseInt(b.id.replace(/\D/g, ""), 10) : 0;
+        if (aTime && bTime) return bTime - aTime;
+        return new Date(b.created || 0).getTime() - new Date(a.created || 0).getTime();
+      });
+
+      setTasks(sorted);
     };
     loadTasks();
     const unsubscribe = subscribeToCRMStore(loadTasks);
@@ -143,8 +153,35 @@ export default function EmployeeTasksPage() {
     setEvidenceImageData(null);
   };
 
+  const isPresentToday = Boolean(
+    empCode && getEmployeeLiveStatus(getCRMStore(), empCode, empName).isOnDuty
+  );
+
   return (
     <div className="space-y-4 pb-28">
+      {!isPresentToday && (
+        <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl flex items-center justify-between gap-3 text-amber-900 shadow-xs animate-in fade-in">
+          <div className="flex items-center gap-3">
+            <AlertCircle className="w-5 h-5 text-amber-600 shrink-0" />
+            <div>
+              <div className="font-bold text-xs">
+                {lang === "hi" ? "चेक-इन आवश्यक है" : "Check-In Required"}
+              </div>
+              <div className="text-[11px] text-amber-700">
+                {lang === "hi"
+                  ? "आज के कार्य देखने और शुरू करने के लिए कृपया होम पेज पर चेक-इन पूरा करें।"
+                  : "Please complete check-in on the Home page to start working on today's tasks."}
+              </div>
+            </div>
+          </div>
+          <Link
+            href="/app"
+            className="px-3.5 py-1.5 bg-amber-600 text-white rounded-xl text-xs font-bold hover:bg-amber-700 shrink-0 shadow-xs"
+          >
+            {lang === "hi" ? "चेक-इन करें" : "Check-In"}
+          </Link>
+        </div>
+      )}
       {/* Toast */}
       {toastMessage && (
         <motion.div
