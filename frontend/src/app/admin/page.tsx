@@ -113,7 +113,7 @@ export default function AdminDashboardPage() {
   const inactiveStaff = storeData ? getInactiveStaffList(storeData, 2) : [];
 
   // Working staff members (excluding System Administrator)
-  const staffMembers = employees.filter((emp) => !emp.code.includes("ADMIN") && emp.department !== "Management");
+  const staffMembers = employees.filter((emp) => emp && emp.code && !emp.code.includes("ADMIN") && emp.department !== "Management");
 
   // Present employees: unified check using getEmployeeLiveStatus
   const presentEmployees = staffMembers.filter((emp) => {
@@ -156,33 +156,33 @@ export default function AdminDashboardPage() {
   const recentActivities: Array<{ title: string; desc: string; time: string; icon: any; color: string }> = [];
 
   // Add latest task submissions
-  tasks.filter((t) => t.status === "Submitted" || t.status === "Completed").slice(0, 2).forEach((t) => {
+  tasks.filter((t) => t && (t.status === "Submitted" || t.status === "Completed")).slice(0, 2).forEach((t) => {
     recentActivities.push({
       title: t.status === "Completed" ? "Task Approved" : "Task Submitted",
-      desc: `${t.title} (${t.assignee})`,
-      time: t.created,
+      desc: `${t.title || "Task"} (${t.assignee || "Staff"})`,
+      time: t.created || "Today",
       icon: CheckCircle2,
       color: "text-emerald-600 bg-emerald-50",
     });
   });
 
   // Add latest orders
-  orders.slice(0, 2).forEach((o) => {
+  orders.filter((o) => o && o.id).slice(0, 2).forEach((o) => {
     recentActivities.push({
-      title: `Order ${o.status}: ${o.orderCode}`,
-      desc: `${o.customerName} • ${o.itemsCount} items (${o.claimedBy ? `Claimed by ${o.claimedBy}` : "Pool"})`,
-      time: o.created,
+      title: `Order ${o.status || "Open"}: ${o.orderCode || o.id}`,
+      desc: `${o.customerName || "Customer"} • ${o.itemsCount || 0} items (${o.claimedBy ? `Claimed by ${o.claimedBy}` : "Pool"})`,
+      time: o.created || "Today",
       icon: Package,
       color: "text-blue-600 bg-blue-50",
     });
   });
 
   // Add latest ledger
-  ledger.slice(0, 2).forEach((l) => {
+  ledger.filter((l) => l && l.id).slice(0, 2).forEach((l) => {
     recentActivities.push({
-      title: l.type.replace(/_/g, " "),
-      desc: `₹${l.amount.toLocaleString()} for ${l.employeeName}`,
-      time: l.date,
+      title: (l.type || "ENTRY").replace(/_/g, " "),
+      desc: `₹${(Number(l.amount) || 0).toLocaleString()} for ${l.employeeName || "Staff"}`,
+      time: l.date || "Today",
       icon: CircleDollarSign,
       color: "text-purple-600 bg-purple-50",
     });

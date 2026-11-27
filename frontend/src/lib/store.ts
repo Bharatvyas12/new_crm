@@ -101,7 +101,8 @@ export const getInactiveStaffList = (store: CRMStoreData, thresholdHours: number
 };
 
 // Centralized Reactive Client Store with Real-Time Cross-Device Cloud Sync
-import { pushStoreToCloud, initCloudSync } from "./syncEngine";
+// Dynamic imports used below to prevent circular dependency
+
 
 export interface ShopSettings {
   shopName: string;
@@ -953,9 +954,11 @@ export const saveCRMStore = (
     }
 
     // Push asynchronously to the cloud backend for cross-device sync
-    pushStoreToCloud(data, {
-      deletedTaskIds: options?.deletedTaskIds,
-      deletedOrderIds: allDeleted,
+    import("./syncEngine").then((mod) => {
+      mod.pushStoreToCloud(data, {
+        deletedTaskIds: options?.deletedTaskIds,
+        deletedOrderIds: allDeleted,
+      });
     });
   } catch (err) {
     console.error("Failed to save store:", err);
@@ -973,7 +976,7 @@ export const subscribeToCRMStore = (callback: () => void): (() => void) => {
   if (typeof window === "undefined") return () => {};
 
   // Initialize cloud background synchronization
-  initCloudSync();
+  import("./syncEngine").then((mod) => mod.initCloudSync());
 
   const handleCustom = () => {
     callback();

@@ -154,8 +154,11 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 
     // Check against store admin or default credentials
     const store = getCRMStore();
-    const adminEmp = store.employees.find(
-      (e) => (e.email.toLowerCase() === emailTrim || e.code.toLowerCase() === emailTrim) && (e.initialPassword === passTrim || passTrim === "admin123")
+    const adminEmp = (store.employees || []).find(
+      (e) => e && (
+        ((e.email || "").toLowerCase() === emailTrim || (e.code || "").toLowerCase() === emailTrim) &&
+        (e.initialPassword === passTrim || passTrim === "admin123")
+      )
     );
 
     if (
