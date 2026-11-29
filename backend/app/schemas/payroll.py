@@ -9,6 +9,11 @@ class PayrollRunCreate(BaseModel):
     notes: str | None = None
 
 
+class PayrollGenerateRequest(BaseModel):
+    month_year: str = Field(..., pattern=r"^\d{4}-\d{2}$", description="Month in YYYY-MM format e.g. 2026-11")
+    notes: str | None = None
+
+
 class PayrollRunResponse(BaseModel):
     id: uuid.UUID
     period_start: str

@@ -55,10 +55,39 @@ class LedgerService:
     async def request_advance(
         self, employee_id: uuid.UUID, data: AdvanceRequest
     ) -> EmployeeAdvance:
+        MAX_SINGLE_ADVANCE = 50000.0
+        MAX_TOTAL_OUTSTANDING = 100000.0
+
+        if data.amount <= 0:
+            raise BusinessRuleError("Advance amount must be greater than zero")
+        if data.amount > MAX_SINGLE_ADVANCE:
+            raise BusinessRuleError(
+                f"Requested advance exceeds single advance policy limit of ₹{MAX_SINGLE_ADVANCE:,.0f}"
+            )
+
+        # Check existing outstanding advances for over-draw protection
+        existing_res = await self.db.execute(
+            select(func.coalesce(func.sum(EmployeeAdvance.outstanding), 0.0)).where(
+                and_(
+                    EmployeeAdvance.employee_id == employee_id,
+                    EmployeeAdvance.status.in_([
+                        AdvanceStatus.PENDING.value,
+                        AdvanceStatus.APPROVED.value,
+                        AdvanceStatus.DISBURSED.value,
+                    ]),
+                )
+            )
+        )
+        current_outstanding = float(existing_res.scalar() or 0.0)
+        if current_outstanding + data.amount > MAX_TOTAL_OUTSTANDING:
+            raise BusinessRuleError(
+                f"Total advances would exceed policy limit of ₹{MAX_TOTAL_OUTSTANDING:,.0f} (Current outstanding: ₹{current_outstanding:,.0f})"
+            )
+
         advance = EmployeeAdvance(
             employee_id=employee_id,
-            amount=data.amount,
-            outstanding=data.amount,
+            amount=round(data.amount, 2),
+            outstanding=round(data.amount, 2),
             reason=data.reason,
             repayment_mode=data.repayment_mode,
             status=AdvanceStatus.PENDING.value,
@@ -178,13 +207,31 @@ class LedgerService:
         employee_id: uuid.UUID | None = None,
         skip: int = 0,
         limit: int = 50,
+        date_from: str | None = None,
+        date_to: str | None = None,
     ) -> dict:
         query = select(LedgerEntry)
         count_query = select(func.count(LedgerEntry.id))
 
+        filters = []
         if employee_id:
-            query = query.where(LedgerEntry.employee_id == employee_id)
-            count_query = count_query.where(LedgerEntry.employee_id == employee_id)
+            filters.append(LedgerEntry.employee_id == employee_id)
+        if date_from:
+            try:
+                parsed_from = datetime.strptime(date_from.strip(), "%Y-%m-%d")
+                filters.append(LedgerEntry.created_at >= parsed_from)
+            except (ValueError, AttributeError):
+                pass
+        if date_to:
+            try:
+                parsed_to = datetime.strptime(date_to.strip(), "%Y-%m-%d")
+                filters.append(LedgerEntry.created_at <= parsed_to)
+            except (ValueError, AttributeError):
+                pass
+
+        if filters:
+            query = query.where(and_(*filters))
+            count_query = count_query.where(and_(*filters))
 
         total = (await self.db.execute(count_query)).scalar() or 0
         result = await self.db.execute(
@@ -192,3 +239,32 @@ class LedgerService:
         )
         entries = result.scalars().all()
         return {"entries": entries, "total": total}
+
+    async def export_ledger_csv(
+        self,
+        employee_id: uuid.UUID | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+    ) -> str:
+        data = await self.get_employee_ledger(
+            employee_id=employee_id, skip=0, limit=1000, date_from=date_from, date_to=date_to
+        )
+        entries = data.get("entries", [])
+
+        import io
+        import csv
+        output = io.StringIO()
+        writer = csv.writer(output)
+        writer.writerow(["Entry ID", "Employee ID", "Type", "Amount", "Running Balance", "Description", "Created At"])
+
+        for e in entries:
+            writer.writerow([
+                str(e.id),
+                str(e.employee_id),
+                e.entry_type,
+                f"{float(e.amount):.2f}",
+                f"{float(e.running_balance):.2f}",
+                e.description or "",
+                e.created_at.isoformat() if e.created_at else "",
+            ])
+        return output.getvalue()

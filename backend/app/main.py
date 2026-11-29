@@ -73,6 +73,18 @@ def create_app() -> FastAPI:
             },
         )
 
+    @app.exception_handler(Exception)
+    async def generic_exception_handler(request: Request, exc: Exception):
+        import logging
+        logging.getLogger("uvicorn.error").error(f"Unhandled Exception at {request.url}: {exc}", exc_info=True)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "detail": "An internal server error occurred. Please contact system support.",
+                "error_code": "INTERNAL_SERVER_ERROR",
+            },
+        )
+
     # Register all routers
     prefix = settings.API_V1_STR
     app.include_router(auth.router, prefix=prefix)

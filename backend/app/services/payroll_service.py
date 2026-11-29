@@ -10,11 +10,44 @@ from app.exceptions import NotFoundError, BusinessRuleError
 from datetime import datetime, timezone
 import uuid
 import json
+import calendar
 
 
 class PayrollService:
     def __init__(self, db: AsyncSession):
         self.db = db
+
+    async def generate_monthly_payroll(
+        self, month_year: str, user_id: uuid.UUID, notes: str | None = None
+    ) -> dict:
+        try:
+            year, month = map(int, month_year.split("-"))
+            _, last_day = calendar.monthrange(year, month)
+            period_start = f"{month_year}-01"
+            period_end = f"{month_year}-{last_day:02d}"
+        except Exception:
+            raise BusinessRuleError("Invalid month_year format. Expected YYYY-MM")
+
+        # Idempotent check
+        existing = await self.db.execute(
+            select(PayrollRun).where(
+                and_(
+                    PayrollRun.period_start == period_start,
+                    PayrollRun.period_end == period_end,
+                )
+            )
+        )
+        run = existing.scalars().first()
+        if not run:
+            run_data = PayrollRunCreate(
+                period_start=period_start,
+                period_end=period_end,
+                notes=notes or f"Automated batch payroll for {month_year}",
+            )
+            run = await self.create_run(run_data, user_id)
+            run = await self.generate_records(run.id)
+
+        return await self.get_run_detail(run.id)
 
     async def create_run(
         self, data: PayrollRunCreate, user_id: uuid.UUID

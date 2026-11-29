@@ -1,13 +1,23 @@
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
-from app.schemas.payroll import PayrollRunCreate
+from app.schemas.payroll import PayrollRunCreate, PayrollGenerateRequest
 from app.services.payroll_service import PayrollService
 from app.dependencies import require
 from app.models.user import User
 import uuid
 
 router = APIRouter(prefix="/payroll", tags=["payroll"])
+
+
+@router.post("/generate")
+async def generate_monthly_payroll(
+    data: PayrollGenerateRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require("payroll.run")),
+):
+    service = PayrollService(db)
+    return await service.generate_monthly_payroll(data.month_year, user.id, data.notes)
 
 
 @router.get("/runs")

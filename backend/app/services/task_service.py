@@ -146,6 +146,36 @@ class TaskService:
         tasks = result.scalars().all()
         return {"tasks": tasks, "total": total}
 
+    async def get_analytics(self) -> dict:
+        result = await self.db.execute(
+            select(Task.status, func.count(Task.id)).group_by(Task.status)
+        )
+        counts_by_status = dict(result.all())
+        total = sum(counts_by_status.values())
+
+        # Overdue tasks: due_date < now and status not in (COMPLETED, APPROVED)
+        now_dt = datetime.now(timezone.utc)
+        overdue_result = await self.db.execute(
+            select(func.count(Task.id)).where(
+                and_(
+                    Task.due_date < now_dt,
+                    Task.status.notin_([TaskStatus.APPROVED.value, "COMPLETED"]),
+                )
+            )
+        )
+        overdue_count = overdue_result.scalar() or 0
+
+        return {
+            "total_tasks": total,
+            "counts_by_status": counts_by_status,
+            "overdue_tasks": overdue_count,
+            "completion_rate": (
+                round((counts_by_status.get(TaskStatus.APPROVED.value, 0) + counts_by_status.get("COMPLETED", 0)) / total * 100, 1)
+                if total > 0
+                else 0.0
+            ),
+        }
+
     async def get_task_detail(self, task_id: uuid.UUID) -> dict:
         result = await self.db.execute(
             select(Task)

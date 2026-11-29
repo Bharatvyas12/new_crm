@@ -10,10 +10,19 @@ import uuid
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
 
+@router.get("/analytics")
+async def get_task_analytics(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require("tasks.read.all")),
+):
+    service = TaskService(db)
+    return await service.get_analytics()
+
+
 @router.get("/")
 async def list_tasks(
     status: str | None = None,
-    skip: int = Query(0, ge=0),
+    skip: int = Query(0, ge=0, le=10000),
     limit: int = Query(50, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("tasks.read.all")),
@@ -25,7 +34,7 @@ async def list_tasks(
 @router.get("/me")
 async def my_tasks(
     status: str | None = None,
-    skip: int = Query(0, ge=0),
+    skip: int = Query(0, ge=0, le=10000),
     limit: int = Query(50, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("tasks.read.self")),
