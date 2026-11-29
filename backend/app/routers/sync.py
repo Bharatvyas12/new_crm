@@ -661,7 +661,7 @@ def _merge_active_shifts(existing_shifts: dict, incoming_shifts: dict) -> dict:
             shift_ts = float(shift.get("checkInTimestamp") or 0)
             is_recent = shift_ts > 0 and (now_ts - shift_ts < 24 * 3600 * 1000)
             is_active = shift_state in ("ACTIVE", "ON_BREAK")
-            is_today = (shift_date == today_str) or (today_str in shift_date) or (shift_date == today_iso) or is_recent or is_active
+            is_today = (shift_date == today_str) or (today_str in shift_date) or (shift_date == today_iso) or is_recent
 
             if is_today:
                 existing = merged.get(emp_code)
@@ -682,7 +682,7 @@ def _merge_active_shifts(existing_shifts: dict, incoming_shifts: dict) -> dict:
             shift_ts = float(shift.get("checkInTimestamp") or 0)
             is_recent = shift_ts > 0 and (now_ts - shift_ts < 24 * 3600 * 1000)
             is_active = shift_state in ("ACTIVE", "ON_BREAK")
-            is_today = (shift_date == today_str) or (today_str in shift_date) or (shift_date == today_iso) or is_recent or is_active
+            is_today = (shift_date == today_str) or (today_str in shift_date) or (shift_date == today_iso) or is_recent
             if is_today:
                 cleaned[emp_code] = shift
     return cleaned
@@ -716,6 +716,13 @@ def _reconcile_active_shifts_and_attendance(data: Dict[str, Any]) -> None:
     # 1. From activeShifts to attendance
     for code, shift in list(active_shifts.items()):
         if isinstance(shift, dict) and shift.get("shiftState") in ("ACTIVE", "ON_BREAK"):
+            shift_date_chk = str(shift.get("date") or "").strip()
+            shift_ts_chk = float(shift.get("checkInTimestamp") or 0)
+            is_recent_chk = shift_ts_chk > 0 and (now_ts - shift_ts_chk < 24 * 3600 * 1000)
+            today_iso_chk = datetime.now().strftime("%Y-%m-%d")
+            if not ((shift_date_chk == today_str) or (today_str in shift_date_chk) or (shift_date_chk == today_iso_chk) or is_recent_chk):
+                active_shifts.pop(code, None)
+                continue
             c = str(shift.get("employeeCode") or code).strip().lower()
             shift_date = str(shift.get("date") or today_str).strip()
             key = (c, shift_date)

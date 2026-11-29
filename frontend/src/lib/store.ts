@@ -1985,8 +1985,9 @@ export const getEmployeeLiveStatus = (
   const cleanCode = (employeeCode || "").trim().toLowerCase();
   const cleanName = (employeeName || "").trim().toLowerCase();
 
-  const shift = findActiveShiftInStore(store, employeeCode, employeeName);
-  const isTodayShift = Boolean(shift && isShiftForToday(shift));
+  const rawShift = findActiveShiftInStore(store, employeeCode, employeeName);
+  const isTodayShift = Boolean(rawShift && isShiftForToday(rawShift));
+  const shift = isTodayShift ? rawShift : null;
 
   const todayStr = new Date().toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
   const todayISO = new Date().toISOString().split("T")[0];
@@ -2091,45 +2092,12 @@ export const getEmployeeLiveStatus = (
 
 export const getActiveShift = (employeeCode: string, employeeName?: string): ActiveShiftState | null => {
   const store = getCRMStore();
-  const shift = findActiveShiftInStore(store, employeeCode, employeeName);
-  if (shift) return shift;
-
-  // Fallback auto-hydration: If employee is marked Present today in attendance without checkout, hydrate shift!
-  const today = new Date().toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
-  const cleanCode = (employeeCode || "").trim().toLowerCase();
-  const cleanName = (employeeName || "").trim().toLowerCase();
-
-  const att = (store.attendance || []).find(
-    (a) =>
-      a.date === today &&
-      a.status === "Present" &&
-      (!a.checkOut || a.checkOut === "—" || a.checkOut.trim() === "") &&
-      ((cleanCode && a.employeeCode.toLowerCase() === cleanCode) ||
-        (cleanName && a.employeeName.toLowerCase() === cleanName))
-  );
-
-  if (att) {
-    const nowTime = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    const hydratedShift: ActiveShiftState = {
-      employeeCode: att.employeeCode || employeeCode,
-      employeeName: att.employeeName || employeeName || "Employee",
-      department: att.department || "Operations",
-      shiftState: "ACTIVE",
-      checkInTime: att.checkIn || nowTime,
-      checkInTimestamp: Date.now() - 3600000,
-      totalBreakSeconds: 0,
-      date: today,
-      distanceM: att.distanceM || 5,
-    };
-    if (!store.activeShifts) store.activeShifts = {};
-    store.activeShifts[hydratedShift.employeeCode] = hydratedShift;
-    if (employeeCode && employeeCode !== hydratedShift.employeeCode) {
-      store.activeShifts[employeeCode] = hydratedShift;
-    }
-    saveCRMStore(store);
-    return hydratedShift;
+  const rawShift = findActiveShiftInStore(store, employeeCode, employeeName);
+  const isToday = rawShift && isShiftForToday(rawShift);
+  if (isToday) {
+    return rawShift;
   }
-
+  // fallback – no shift for today
   return null;
 };
 

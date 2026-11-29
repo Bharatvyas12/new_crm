@@ -29,6 +29,7 @@ import {
   AttendanceRecord,
   CRMStoreData,
   getEmployeeLiveStatus,
+  isShiftForToday,
 } from "@/lib/store";
 
 export interface AttendanceDisplayRecord extends AttendanceRecord {
@@ -125,7 +126,7 @@ export default function AdminAttendanceRegisterPage() {
           null;
 
         const live = getEmployeeLiveStatus(store, emp.code, emp.name);
-        const shift: any =
+        const rawShift: any =
           activeShifts[emp.code] ||
           activeShifts[(emp.code || "").toUpperCase()] ||
           activeShifts[(emp.code || "").toLowerCase()] ||
@@ -137,6 +138,8 @@ export default function AdminAttendanceRegisterPage() {
           }) ||
           live.shift ||
           null;
+
+        const shift: any = isTargetToday && isShiftForToday(rawShift) ? rawShift : null;
 
         const isShiftOnDuty = Boolean(
           shift && (shift.shiftState === "ACTIVE" || shift.shiftState === "ON_BREAK")
@@ -151,7 +154,7 @@ export default function AdminAttendanceRegisterPage() {
           const checkIn = shift?.checkInTime || live.checkInTime || existing?.checkIn || "09:00 AM";
           const checkOut = (!isShiftOnDuty && existing?.checkOut && existing.checkOut !== "—") ? existing.checkOut : "—";
           const workedHours = live.workedHours > 0 ? live.workedHours : (existing?.workedHours || 0);
-          const classification = live.classification || (workedHours >= requiredDailyHours ? "FULL_DAY" : workedHours >= requiredDailyHours / 2 ? "HALF_DAY" : "PARTIAL_DAY");
+          const classification = (live.classification && live.classification !== "ABSENT") ? live.classification : (workedHours >= requiredDailyHours ? "FULL_DAY" : workedHours >= requiredDailyHours / 2 ? "HALF_DAY" : "PARTIAL_DAY");
 
           return {
             id: existing?.id || `att-live-${emp.code}`,
