@@ -1,5 +1,6 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
+from sqlalchemy.exc import IntegrityError
 from app.models.attendance import (
     AttendanceRecord, AttendanceEvent, AttendanceCorrection,
     DayClassification, EventType, CorrectionStatus,
@@ -8,17 +9,38 @@ from app.schemas.attendance import (
     CheckInRequest, CheckOutRequest, CorrectionRequest, CorrectionReviewRequest,
 )
 from app.exceptions import NotFoundError, BusinessRuleError, ConflictError
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, date
 import uuid
 import math
 
 
+def ensure_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 class AttendanceService:
-    def __init__(self, db: AsyncSession):
+    def __init__(
+        self,
+        db: AsyncSession,
+        shift_start_hour: int = 9,
+        grace_minutes: int = 10,
+        shift_end_hour: int = 19,
+        full_day_threshold: float = 10.0,
+        half_day_threshold: float = 5.0,
+    ):
         self.db = db
+        self.shift_start_hour = shift_start_hour
+        self.grace_minutes = grace_minutes
+        self.shift_end_hour = shift_end_hour
+        self.full_day_threshold = full_day_threshold
+        self.half_day_threshold = half_day_threshold
 
     async def get_today_status(self, employee_id: uuid.UUID) -> dict:
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today = datetime.now(timezone.utc).date().isoformat()
         result = await self.db.execute(
             select(AttendanceRecord).where(
                 and_(
@@ -47,7 +69,8 @@ class AttendanceService:
         # Calculate current work duration
         work_minutes = 0.0
         if record.check_in_time and not has_checked_out:
-            elapsed = datetime.now(timezone.utc) - record.check_in_time
+            ci_utc = ensure_utc(record.check_in_time)
+            elapsed = datetime.now(timezone.utc) - ci_utc
             work_minutes = elapsed.total_seconds() / 60.0
             if record.break_duration_minutes:
                 work_minutes -= record.break_duration_minutes
@@ -57,13 +80,13 @@ class AttendanceService:
             "has_checked_out": has_checked_out,
             "is_on_break": is_on_break,
             "record": record,
-            "current_work_duration_minutes": round(work_minutes, 1),
+            "current_work_duration_minutes": round(max(0.0, work_minutes), 1),
         }
 
     async def check_in(
         self, employee_id: uuid.UUID, data: CheckInRequest
     ) -> AttendanceRecord:
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today = datetime.now(timezone.utc).date().isoformat()
         now = datetime.now(timezone.utc)
 
         # Check if already checked in today
@@ -88,11 +111,9 @@ class AttendanceService:
             if dup.scalars().first():
                 raise ConflictError("Duplicate check-in request")
 
-        # Determine if late (grace period: 10 minutes after 09:00)
-        # This would read from settings in production
-        shift_start_hour = 9
-        is_late = now.hour > shift_start_hour or (
-            now.hour == shift_start_hour and now.minute > 10
+        # Determine if late based on configured shift start & grace minutes
+        is_late = now.hour > self.shift_start_hour or (
+            now.hour == self.shift_start_hour and now.minute > self.grace_minutes
         )
 
         record = AttendanceRecord(
@@ -104,7 +125,8 @@ class AttendanceService:
             check_in_accuracy=data.accuracy,
             qr_token_used=data.qr_token,
             is_late=is_late,
-            day_classification=DayClassification.ABSENT.value,
+            is_early_checkout=False,
+            day_classification=DayClassification.PARTIAL_DAY.value,
         )
         self.db.add(record)
         await self.db.flush()
@@ -120,15 +142,30 @@ class AttendanceService:
             qr_token=data.qr_token,
             idempotency_key=data.idempotency_key,
         )
-        self.db.add(event)
-        await self.db.flush()
+        try:
+            self.db.add(event)
+            await self.db.flush()
+        except IntegrityError:
+            await self.db.rollback()
+            raise ConflictError("Duplicate attendance event key")
+
         return record
 
     async def check_out(
         self, employee_id: uuid.UUID, data: CheckOutRequest
     ) -> AttendanceRecord:
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today = datetime.now(timezone.utc).date().isoformat()
         now = datetime.now(timezone.utc)
+
+        # Idempotency check for check_out
+        if data.idempotency_key:
+            dup = await self.db.execute(
+                select(AttendanceEvent).where(
+                    AttendanceEvent.idempotency_key == data.idempotency_key
+                )
+            )
+            if dup.scalars().first():
+                raise ConflictError("Duplicate check-out request")
 
         result = await self.db.execute(
             select(AttendanceRecord).where(
@@ -144,12 +181,13 @@ class AttendanceService:
         if record.check_out_time:
             raise BusinessRuleError("Already checked out")
 
-        # End any active break
+        # End any active break and prevent double counting
         if record.break_start_time and not record.break_end_time:
             record.break_end_time = now
-            break_dur = (now - record.break_start_time).total_seconds() / 60.0
+            bs_utc = ensure_utc(record.break_start_time)
+            break_dur = max(0.0, (now - bs_utc).total_seconds() / 60.0)
             record.break_duration_minutes = (
-                record.break_duration_minutes or 0
+                record.break_duration_minutes or 0.0
             ) + break_dur
 
         record.check_out_time = now
@@ -166,12 +204,17 @@ class AttendanceService:
             longitude=data.longitude,
             idempotency_key=data.idempotency_key,
         )
-        self.db.add(event)
-        await self.db.flush()
+        try:
+            self.db.add(event)
+            await self.db.flush()
+        except IntegrityError:
+            await self.db.rollback()
+            raise ConflictError("Duplicate attendance event key")
+
         return record
 
     async def start_break(self, employee_id: uuid.UUID) -> None:
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today = datetime.now(timezone.utc).date().isoformat()
         now = datetime.now(timezone.utc)
 
         result = await self.db.execute(
@@ -189,6 +232,7 @@ class AttendanceService:
             raise BusinessRuleError("Already on break")
 
         record.break_start_time = now
+        record.break_end_time = None
 
         event = AttendanceEvent(
             record_id=record.id,
@@ -199,7 +243,7 @@ class AttendanceService:
         await self.db.flush()
 
     async def end_break(self, employee_id: uuid.UUID) -> None:
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today = datetime.now(timezone.utc).date().isoformat()
         now = datetime.now(timezone.utc)
 
         result = await self.db.execute(
@@ -215,9 +259,10 @@ class AttendanceService:
             raise BusinessRuleError("Not currently on break")
 
         record.break_end_time = now
-        break_dur = (now - record.break_start_time).total_seconds() / 60.0
+        bs_utc = ensure_utc(record.break_start_time)
+        break_dur = max(0.0, (now - bs_utc).total_seconds() / 60.0)
         record.break_duration_minutes = (
-            record.break_duration_minutes or 0
+            record.break_duration_minutes or 0.0
         ) + break_dur
 
         event = AttendanceEvent(
@@ -233,45 +278,42 @@ class AttendanceService:
         if not record.check_in_time or not record.check_out_time:
             return
 
-        total_seconds = (
-            record.check_out_time - record.check_in_time
-        ).total_seconds()
-        break_seconds = (record.break_duration_minutes or 0) * 60
-        worked_seconds = max(0, total_seconds - break_seconds)
+        ci_utc = ensure_utc(record.check_in_time)
+        co_utc = ensure_utc(record.check_out_time)
+        total_seconds = (co_utc - ci_utc).total_seconds()
+        break_seconds = (record.break_duration_minutes or 0.0) * 60.0
+        worked_seconds = max(0.0, total_seconds - break_seconds)
         worked_hours = worked_seconds / 3600.0
 
         # Round to 2 decimal places
         record.work_hours = round(worked_hours, 2)
 
-        # Day classification thresholds (would read from settings)
-        full_day_threshold = 10.0
-        half_day_threshold = 5.0
-        partial_threshold = 0.5
-
-        if worked_hours >= full_day_threshold:
+        # Day classification thresholds
+        if worked_hours >= self.full_day_threshold:
             record.day_classification = DayClassification.FULL_DAY.value
-        elif worked_hours >= half_day_threshold:
+        elif worked_hours >= self.half_day_threshold:
             record.day_classification = DayClassification.HALF_DAY.value
-        elif worked_hours >= partial_threshold:
+        elif worked_hours >= 0.5:
             record.day_classification = DayClassification.PARTIAL_DAY.value
         else:
             record.day_classification = DayClassification.ABSENT.value
 
         # Overtime: after full_day_threshold hours, in 30-min blocks, max 4h
+        raw_overtime = max(0.0, worked_hours - self.full_day_threshold)
         overtime = 0.0
-        if worked_hours > full_day_threshold:
-            raw_overtime = worked_hours - full_day_threshold
+        if raw_overtime > 0:
             overtime = math.floor(raw_overtime * 2) / 2  # 30-min blocks
             overtime = min(overtime, 4.0)  # Cap at 4 hours
         record.overtime_hours = round(overtime, 2)
 
-        # Early checkout check (grace: 10 min before 19:00)
-        shift_end_hour = 19
-        if record.check_out_time.hour < shift_end_hour - 1 or (
-            record.check_out_time.hour == shift_end_hour - 1
+        # Early checkout check
+        if record.check_out_time.hour < self.shift_end_hour - 1 or (
+            record.check_out_time.hour == self.shift_end_hour - 1
             and record.check_out_time.minute < 50
         ):
-            record.is_early_checkout = worked_hours < full_day_threshold
+            record.is_early_checkout = worked_hours < self.full_day_threshold
+        else:
+            record.is_early_checkout = False
 
     async def recompute_record(self, record_id: uuid.UUID) -> AttendanceRecord:
         result = await self.db.execute(
@@ -299,9 +341,17 @@ class AttendanceService:
         if employee_id:
             filters.append(AttendanceRecord.employee_id == employee_id)
         if date_from:
-            filters.append(AttendanceRecord.date >= date_from)
+            try:
+                norm_from = datetime.strptime(date_from.strip(), "%Y-%m-%d").date().isoformat()
+                filters.append(AttendanceRecord.date >= norm_from)
+            except (ValueError, AttributeError):
+                filters.append(AttendanceRecord.date >= date_from)
         if date_to:
-            filters.append(AttendanceRecord.date <= date_to)
+            try:
+                norm_to = datetime.strptime(date_to.strip(), "%Y-%m-%d").date().isoformat()
+                filters.append(AttendanceRecord.date <= norm_to)
+            except (ValueError, AttributeError):
+                filters.append(AttendanceRecord.date <= date_to)
 
         if filters:
             query = query.where(and_(*filters))

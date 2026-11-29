@@ -4,21 +4,21 @@ from datetime import datetime
 
 
 class CheckInRequest(BaseModel):
-    latitude: float | None = None
-    longitude: float | None = None
-    accuracy: float | None = None
-    qr_token: str | None = None
-    idempotency_key: str | None = None
+    latitude: float | None = Field(None, ge=-90.0, le=90.0)
+    longitude: float | None = Field(None, ge=-180.0, le=180.0)
+    accuracy: float | None = Field(None, ge=0.0)
+    qr_token: str | None = Field(None, max_length=255)
+    idempotency_key: str | None = Field(None, max_length=64)
 
 
 class CheckOutRequest(BaseModel):
-    latitude: float | None = None
-    longitude: float | None = None
-    idempotency_key: str | None = None
+    latitude: float | None = Field(None, ge=-90.0, le=90.0)
+    longitude: float | None = Field(None, ge=-180.0, le=180.0)
+    idempotency_key: str | None = Field(None, max_length=64)
 
 
 class BreakRequest(BaseModel):
-    idempotency_key: str | None = None
+    idempotency_key: str | None = Field(None, max_length=64)
 
 
 class AttendanceResponse(BaseModel):

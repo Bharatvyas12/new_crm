@@ -125,12 +125,15 @@ export default function TasksPage() {
   };
 
   const parseTaskTime = (t: TaskItem): number => {
-    if (t.id && t.id.startsWith("tsk-")) {
+    if (!t) return 0;
+    if (t.id && typeof t.id === "string" && t.id.startsWith("tsk-")) {
       const num = parseInt(t.id.replace(/\D/g, ""), 10);
       if (num > 1000000000) return num;
     }
-    const d = new Date(t.created || 0).getTime();
-    return isNaN(d) ? 0 : d;
+    const safeStr = String(t.created || "").replace(/\s+at\s+/i, ", ").trim();
+    const d = new Date(safeStr).getTime();
+    if (!isNaN(d) && d > 0) return d;
+    return 0;
   };
 
   const sortedTasks = [...tasks].sort((a, b) => parseTaskTime(b) - parseTaskTime(a));

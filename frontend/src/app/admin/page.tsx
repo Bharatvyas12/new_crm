@@ -180,7 +180,7 @@ export default function AdminDashboardPage() {
   // Add latest ledger
   ledger.filter((l) => l && l.id).slice(0, 2).forEach((l) => {
     recentActivities.push({
-      title: (l.type || "ENTRY").replace(/_/g, " "),
+      title: String(l.type || "ENTRY").replace(/_/g, " "),
       desc: `₹${(Number(l.amount) || 0).toLocaleString()} for ${l.employeeName || "Staff"}`,
       time: l.date || "Today",
       icon: CircleDollarSign,

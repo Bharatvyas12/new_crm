@@ -149,11 +149,13 @@ export default function LeavesPage() {
   };
 
   const parseLeaveTime = (l: LeaveRequest): number => {
-    if (l.id && l.id.startsWith("lv-")) {
+    if (!l) return 0;
+    if (l.id && typeof l.id === "string" && l.id.startsWith("lv-")) {
       const num = parseInt(l.id.replace(/\D/g, ""), 10);
       if (num > 1000000000) return num;
     }
-    const d = new Date(l.startDate || l.appliedAt || 0).getTime();
+    const safeStr = String(l.startDate || l.appliedAt || "").replace(/\s+at\s+/i, ", ").trim();
+    const d = new Date(safeStr).getTime();
     return isNaN(d) ? 0 : d;
   };
 
@@ -353,7 +355,7 @@ export default function LeavesPage() {
                       {leave.startDate} {leave.endDate !== leave.startDate ? `➔ ${leave.endDate}` : ""}
                     </div>
                     <div className="text-[11px] text-slate-500 mt-0.5 font-medium">
-                      {leave.days} {leave.days === 1 ? "day" : "days"} ({(leave.period || "FULL_DAY").replace("_", " ")})
+                      {leave.days} {leave.days === 1 ? "day" : "days"} ({String(leave?.period || "FULL_DAY").replace(/_/g, " ")})
                     </div>
                   </td>
 

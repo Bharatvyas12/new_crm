@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.schemas.attendance import (
@@ -8,6 +8,7 @@ from app.schemas.attendance import (
 from app.services.attendance_service import AttendanceService
 from app.dependencies import require, get_current_user
 from app.models.user import User
+from app.exceptions import BusinessRuleError
 import uuid
 
 router = APIRouter(prefix="/attendance", tags=["attendance"])
@@ -31,6 +32,8 @@ async def check_in(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("attendance.checkin.self")),
 ):
+    if not user.employee:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No employee profile associated with this account")
     service = AttendanceService(db)
     record = await service.check_in(user.employee.id, data)
     return {"message": "Checked in successfully", "record_id": str(record.id)}
@@ -42,6 +45,8 @@ async def check_out(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("attendance.checkout.self")),
 ):
+    if not user.employee:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No employee profile associated with this account")
     service = AttendanceService(db)
     record = await service.check_out(user.employee.id, data)
     return {
@@ -58,6 +63,8 @@ async def start_break(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("attendance.checkin.self")),
 ):
+    if not user.employee:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No employee profile associated with this account")
     service = AttendanceService(db)
     await service.start_break(user.employee.id)
     return {"message": "Break started"}
@@ -69,6 +76,8 @@ async def end_break(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("attendance.checkin.self")),
 ):
+    if not user.employee:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No employee profile associated with this account")
     service = AttendanceService(db)
     await service.end_break(user.employee.id)
     return {"message": "Break ended"}
@@ -129,6 +138,8 @@ async def submit_correction(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("attendance.read.self")),
 ):
+    if not user.employee:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No employee profile associated with this account")
     service = AttendanceService(db)
     correction = await service.submit_correction(user.employee.id, data)
     return {"message": "Correction submitted", "id": str(correction.id)}

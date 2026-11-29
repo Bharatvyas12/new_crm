@@ -61,12 +61,17 @@ export default function EmployeeTasksPage() {
         );
       });
 
-      const sorted = [...myFilteredTasks].sort((a, b) => {
-        const aTime = a.id?.startsWith("tsk-") ? parseInt(a.id.replace(/\D/g, ""), 10) : 0;
-        const bTime = b.id?.startsWith("tsk-") ? parseInt(b.id.replace(/\D/g, ""), 10) : 0;
-        if (aTime && bTime) return bTime - aTime;
-        return new Date(b.created || 0).getTime() - new Date(a.created || 0).getTime();
-      });
+      const parseEmpTaskTime = (t: TaskItem): number => {
+        if (!t) return 0;
+        if (t.id && typeof t.id === "string" && t.id.startsWith("tsk-")) {
+          const num = parseInt(t.id.replace(/\D/g, ""), 10);
+          if (num > 1000000000) return num;
+        }
+        const safeStr = String(t.created || "").replace(/\s+at\s+/i, ", ").trim();
+        const d = new Date(safeStr).getTime();
+        return isNaN(d) ? 0 : d;
+      };
+      const sorted = [...myFilteredTasks].sort((a, b) => parseEmpTaskTime(b) - parseEmpTaskTime(a));
 
       setTasks(sorted);
     };
