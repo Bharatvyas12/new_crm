@@ -457,6 +457,15 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
           }
         }
 
+        // 11. Merge auditLogs without losing local entries
+        if (prevStore && Array.isArray(prevStore.auditLogs) && prevStore.auditLogs.length > 0) {
+          const serverAuditIds = new Set((payload.data.auditLogs || []).map((a: any) => a.id));
+          const validLocalAudits = prevStore.auditLogs.filter((a: any) => a && a.id && !serverAuditIds.has(a.id));
+          if (validLocalAudits.length > 0) {
+            payload.data.auditLogs = [...validLocalAudits, ...(payload.data.auditLogs || [])].slice(0, 500);
+          }
+        }
+
         const needsCloudPush = hasLocalOrdersToSync || hasLocalAttToSync || hasLocalShiftToSync || 
                                hasLocalLeavesToSync || hasLocalTasksToSync || hasLocalComplaintsToSync || 
                                hasLocalCorrectionsToSync || hasLocalAdvancesToSync;

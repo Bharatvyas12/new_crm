@@ -17,6 +17,7 @@ from app.routers import (
     roles,
     settings as settings_router,
     sync,
+    audit,
 )
 from contextlib import asynccontextmanager
 
@@ -29,6 +30,17 @@ async def lifespan(app: FastAPI):
         import app.models  # Ensure all model tables are registered
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            # Ensure audit_logs upgrade columns exist on legacy DB schemas
+            from sqlalchemy import text
+            for col_sql in (
+                "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS actor_label VARCHAR(120)",
+                "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS prev_hash VARCHAR(64)",
+                "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS entry_hash VARCHAR(64)",
+            ):
+                try:
+                    await conn.execute(text(col_sql))
+                except Exception:
+                    pass
         print("[Startup] Database tables initialized successfully.")
     except Exception as e:
         print(f"[Startup] DB initialization note: {e}")
@@ -99,6 +111,7 @@ def create_app() -> FastAPI:
     app.include_router(roles.router, prefix=prefix)
     app.include_router(settings_router.router, prefix=prefix)
     app.include_router(sync.router, prefix=prefix)
+    app.include_router(audit.router, prefix=prefix)
 
     @app.get("/health")
     async def health_check():

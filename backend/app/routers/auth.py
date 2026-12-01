@@ -3,9 +3,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.schemas.auth import LoginRequest, UserResponse
 from app.services.auth_service import AuthService
+from app.services.audit_service import AuditService
 from app.dependencies import get_current_user
 from app.models.user import User
 from app.config import settings
+from app.exceptions import AppError
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -18,11 +20,39 @@ async def login(
     db: AsyncSession = Depends(get_db),
 ):
     service = AuthService(db)
-    user = await service.authenticate_user(req.email, req.password)
+    audit = AuditService(db)
+    client_ip = request.client.host if request.client else "unknown"
+    try:
+        user = await service.authenticate_user(req.email, req.password)
+    except AppError as exc:
+        # Standalone commit ensures failed login audit survives even when request errors out
+        await audit.log(
+            actor_user_id=None,
+            actor_label=req.email,
+            category="AUTH",
+            action="LOGIN_FAILED",
+            entity_type="User",
+            entity_id=req.email,
+            ip_address=client_ip,
+            details=f"Failed login attempt for {req.email}: {exc.detail}",
+            standalone=True,
+        )
+        raise
+
     session = await service.create_session(
         user_id=user.id,
-        ip_address=request.client.host if request.client else "unknown",
+        ip_address=client_ip,
         user_agent=request.headers.get("user-agent", ""),
+    )
+    await audit.log(
+        actor_user_id=user.id,
+        actor_label=f"{user.email} ({user.full_name or 'User'})",
+        category="AUTH",
+        action="LOGIN_SUCCESS",
+        entity_type="User",
+        entity_id=str(user.id),
+        ip_address=client_ip,
+        details=f"User {user.email} signed in successfully.",
     )
 
     # Set session cookie
@@ -85,9 +115,22 @@ async def get_me(
 
 @router.post("/logout")
 async def logout(
+    request: Request,
     response: Response,
+    db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
+    audit = AuditService(db)
+    await audit.log(
+        actor_user_id=user.id,
+        actor_label=f"{user.email} ({user.full_name or 'User'})",
+        category="AUTH",
+        action="LOGOUT",
+        entity_type="User",
+        entity_id=str(user.id),
+        ip_address=request.client.host if request.client else "unknown",
+        details=f"User {user.email} signed out.",
+    )
     response.delete_cookie("wcrm_session", path="/")
     response.delete_cookie("wcrm_csrf", path="/")
     return {"message": "Logged out"}

@@ -318,6 +318,7 @@ def _get_initial_clean_store() -> Dict[str, Any]:
         "corrections": [],
         "leaves": [],
         "complaints": [],
+        "auditLogs": [],
         "deletedOrderIds": [],
         "roles": [
             {"id": "1", "name": "ADMIN", "isAdmin": True, "usersCount": 1, "permissions": ["*"]},
@@ -395,6 +396,191 @@ def _load_store_from_disk():
 
 # Initialize store cache immediately upon module loading
 _load_store_from_disk()
+
+
+def _merge_audit_logs(existing_logs: list, incoming_logs: list) -> list:
+    merged_map = {}
+    for entry in (existing_logs or []):
+        if isinstance(entry, dict) and entry.get("id"):
+            merged_map[str(entry["id"])] = entry
+    for entry in (incoming_logs or []):
+        if isinstance(entry, dict) and entry.get("id"):
+            merged_map[str(entry["id"])] = entry
+    items = list(merged_map.values())
+    items.sort(key=lambda it: str(it.get("createdAt") or it.get("timestamp") or ""), reverse=True)
+    return items[:500]
+
+
+def build_sync_audit_entries(
+    prev_state: Dict[str, Any],
+    next_state: Dict[str, Any],
+    ip_address: str = "127.0.0.1",
+    actor_fallback: str = "Sync Client",
+) -> list[dict]:
+    from app.services.audit_service import redact_sensitive_data, compute_audit_hash
+    import uuid as _uuid
+
+    existing_logs = list(next_state.get("auditLogs") or [])
+    prev_hash = existing_logs[0].get("entryHash") if existing_logs and isinstance(existing_logs[0], dict) else "GENESIS"
+    if not prev_hash:
+        prev_hash = "GENESIS"
+
+    new_entries: list[dict] = []
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    now_display = now_dt.strftime("%b %d, %Y, %I:%M %p")
+
+    def _add(category: str, action: str, entity_type: str, entity_id: str, actor: str, details: str, before=None, after=None):
+        nonlocal prev_hash
+        safe_before = redact_sensitive_data(before) if before is not None else None
+        safe_after = redact_sensitive_data(after) if after is not None else None
+        e_hash = compute_audit_hash(
+            prev_hash=prev_hash,
+            category=category,
+            action=action,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            before=safe_before,
+            after=safe_after,
+            details=details,
+            created_at_iso=now_iso,
+        )
+        item = {
+            "id": f"aud-{int(now_dt.timestamp() * 1000)}-{_uuid.uuid4().hex[:6]}",
+            "actor": actor or actor_fallback,
+            "category": category,
+            "action": action,
+            "entity": f"{entity_type} {entity_id}".strip(),
+            "entityType": entity_type,
+            "entityId": entity_id,
+            "before": safe_before,
+            "after": safe_after,
+            "ip": ip_address,
+            "details": details,
+            "prevHash": prev_hash,
+            "entryHash": e_hash,
+            "timestamp": now_display,
+            "createdAt": now_iso,
+        }
+        prev_hash = e_hash
+        new_entries.append(item)
+
+    # 1. Orders diff
+    prev_ord_map = {str(o.get("id")): o for o in (prev_state.get("orders") or []) if isinstance(o, dict) and o.get("id")}
+    for o in (next_state.get("orders") or []):
+        if not isinstance(o, dict) or not o.get("id"):
+            continue
+        oid = str(o["id"])
+        po = prev_ord_map.get(oid)
+        code = o.get("orderCode") or oid
+        if not po:
+            _add("ORDER", "CREATE_ORDER", "Order", code, o.get("createdByName") or "Admin",
+                 f"Order {code} created for {o.get('customerName', 'Customer')} ({o.get('status', 'Open')}).", None, o)
+        elif po.get("status") != o.get("status"):
+            act = "ATOMIC_CLAIM" if o.get("status") == "Claimed" else ("BROADCAST_ORDER" if o.get("status") == "Broadcasted" else "UPDATE_ORDER_STATUS")
+            _add("ORDER", act, "Order", code, o.get("claimedBy") or o.get("packedBy") or "Staff/Admin",
+                 f"Order {code} moved from {po.get('status')} to {o.get('status')}.", {"status": po.get("status")}, {"status": o.get("status"), "claimedBy": o.get("claimedBy")})
+
+    # 2. Employees diff (password/bank/UPI automatically redacted!)
+    prev_emp_map = {str(e.get("code")): e for e in (prev_state.get("employees") or []) if isinstance(e, dict) and e.get("code")}
+    for e in (next_state.get("employees") or []):
+        if not isinstance(e, dict) or not e.get("code"):
+            continue
+        code = str(e["code"])
+        pe = prev_emp_map.get(code)
+        if not pe:
+            _add("EMPLOYEE", "CREATE_EMPLOYEE", "Employee", code, "Admin",
+                 f"Provisioned employee {e.get('name', code)} in {e.get('department', 'Operations')}.", None, e)
+        elif pe != e:
+            _add("EMPLOYEE", "UPDATE_EMPLOYEE", "Employee", code, "Admin",
+                 f"Updated employee profile {e.get('name', code)}.", pe, e)
+
+    # 3. Tasks diff
+    prev_tsk_map = {str(t.get("id")): t for t in (prev_state.get("tasks") or []) if isinstance(t, dict) and t.get("id")}
+    for t in (next_state.get("tasks") or []):
+        if not isinstance(t, dict) or not t.get("id"):
+            continue
+        tid = str(t["id"])
+        pt = prev_tsk_map.get(tid)
+        if not pt:
+            _add("TASK", "CREATE_TASK", "Task", t.get("title") or tid, "Admin",
+                 f"Assigned task '{t.get('title')}' to {t.get('assignee', 'Staff')}.", None, t)
+        elif pt.get("status") != t.get("status"):
+            _add("TASK", f"TASK_{str(t.get('status', '')).upper().replace(' ', '_')}", "Task", t.get("title") or tid, t.get("assignee") or "Admin",
+                 f"Task '{t.get('title')}' status changed from {pt.get('status')} to {t.get('status')}.", {"status": pt.get("status")}, {"status": t.get("status")})
+
+    # 4. Leaves diff
+    prev_lv_map = {str(l.get("id")): l for l in (prev_state.get("leaves") or []) if isinstance(l, dict) and l.get("id")}
+    for l in (next_state.get("leaves") or []):
+        if not isinstance(l, dict) or not l.get("id"):
+            continue
+        lid = str(l["id"])
+        pl = prev_lv_map.get(lid)
+        if not pl:
+            _add("LEAVE", "APPLY_LEAVE", "LeaveRequest", lid, l.get("employeeName") or "Staff",
+                 f"{l.get('employeeName', 'Staff')} applied for {l.get('days', 1)}d {l.get('leaveType', 'Leave')}.", None, l)
+        elif pl.get("status") != l.get("status"):
+            _add("LEAVE", f"LEAVE_{l.get('status', 'UPDATED')}", "LeaveRequest", lid, "Admin",
+                 f"Leave for {l.get('employeeName', 'Staff')} changed from {pl.get('status')} to {l.get('status')}.", {"status": pl.get("status")}, {"status": l.get("status")})
+
+    # 5. Advances diff
+    prev_adv_map = {str(a.get("id")): a for a in (prev_state.get("advances") or []) if isinstance(a, dict) and a.get("id")}
+    for a in (next_state.get("advances") or []):
+        if not isinstance(a, dict) or not a.get("id"):
+            continue
+        aid = str(a["id"])
+        pa = prev_adv_map.get(aid)
+        if not pa:
+            _add("ADVANCE", "REQUEST_ADVANCE", "AdvanceRequest", aid, a.get("employee") or "Staff",
+                 f"{a.get('employee', 'Staff')} requested advance of ₹{a.get('amount', 0)}.", None, a)
+        elif pa.get("status") != a.get("status"):
+            _add("ADVANCE", f"ADVANCE_{str(a.get('status', '')).upper().replace(' ', '_')}", "AdvanceRequest", aid, "Admin",
+                 f"Advance ₹{a.get('amount', 0)} for {a.get('employee', 'Staff')} changed to {a.get('status')}.", {"status": pa.get("status")}, {"status": a.get("status")})
+
+    # 6. Attendance Shifts check-in/out diff
+    prev_shifts = prev_state.get("activeShifts") or {}
+    for code, sh in (next_state.get("activeShifts") or {}).items():
+        if not isinstance(sh, dict):
+            continue
+        psh = prev_shifts.get(code)
+        if not psh:
+            _add("ATTENDANCE", "CHECK_IN", "Shift", code, sh.get("employeeName") or code,
+                 f"{sh.get('employeeName', code)} checked in at {sh.get('checkInTime', '')} ({sh.get('distanceM', 0)}m).", None, sh)
+        elif psh.get("shiftState") != sh.get("shiftState"):
+            _add("ATTENDANCE", f"SHIFT_{sh.get('shiftState', 'UPDATED')}", "Shift", code, sh.get("employeeName") or code,
+                 f"{sh.get('employeeName', code)} shift state: {psh.get('shiftState')} -> {sh.get('shiftState')}.", {"shiftState": psh.get("shiftState")}, {"shiftState": sh.get("shiftState")})
+
+    # 7. Complaints diff
+    prev_cp_map = {str(cp.get("id")): cp for cp in (prev_state.get("complaints") or []) if isinstance(cp, dict) and cp.get("id")}
+    for cp in (next_state.get("complaints") or []):
+        if not isinstance(cp, dict) or not cp.get("id"):
+            continue
+        cpid = str(cp["id"])
+        pcp = prev_cp_map.get(cpid)
+        if not pcp:
+            _add("COMPLAINT", "RAISE_COMPLAINT", "Complaint", cp.get("subject") or cpid, cp.get("raisedBy") or "Staff",
+                 f"New grievance '{cp.get('subject')}' raised by {cp.get('raisedBy', 'Staff')}.", None, cp)
+        elif pcp.get("status") != cp.get("status"):
+            _add("COMPLAINT", f"COMPLAINT_{cp.get('status', 'UPDATED')}", "Complaint", cp.get("subject") or cpid, "Admin",
+                 f"Complaint '{cp.get('subject')}' status changed to {cp.get('status')}.", {"status": pcp.get("status")}, {"status": cp.get("status")})
+
+    # 8. Settings diff
+    prev_set = prev_state.get("settings") or {}
+    next_set = next_state.get("settings") or {}
+    changed_keys = [k for k in next_set.keys() if k != "lastUpdated" and prev_set.get(k) != next_set.get(k)]
+    if changed_keys and prev_set:
+        _add(
+            "SETTINGS",
+            "UPDATE_RULE",
+            "BusinessSetting",
+            ", ".join(changed_keys[:4]),
+            "Admin",
+            f"Updated shop settings ({', '.join(changed_keys)}).",
+            {k: prev_set.get(k) for k in changed_keys},
+            {k: next_set.get(k) for k in changed_keys},
+        )
+
+    return new_entries
 
 
 def _merge_item_lists(existing_list: list, incoming_list: list, key_field: str = "id", deleted_ids: Optional[list] = None) -> list:
@@ -517,6 +703,10 @@ async def load_store_from_postgres() -> bool:
                     pg_data.get("ledger", []),
                     key_field="id"
                 )
+                merged_audits = _merge_audit_logs(
+                    pg_data.get("auditLogs", []),
+                    _store_cache.get("auditLogs", []),
+                )
                 merged_shifts = _merge_active_shifts(
                     pg_data.get("activeShifts", {}),
                     _store_cache.get("activeShifts", {})
@@ -535,6 +725,7 @@ async def load_store_from_postgres() -> bool:
                     "corrections": merged_corrections,
                     "advances": merged_advances,
                     "ledger": merged_ledger,
+                    "auditLogs": merged_audits,
                     "settings": {**(pg_data.get("settings") or {}), **(_store_cache.get("settings") or {})},
                 }
                 _store_version = max(_store_version, record.version or 1)
@@ -621,6 +812,10 @@ async def save_store_to_postgres() -> bool:
                     _store_cache.get("ledger", []),
                     key_field="id"
                 )
+                merged_audits = _merge_audit_logs(
+                    existing_data.get("auditLogs", []),
+                    _store_cache.get("auditLogs", []),
+                )
                 merged_shifts = _merge_active_shifts(
                     existing_data.get("activeShifts", {}),
                     _store_cache.get("activeShifts", {})
@@ -643,6 +838,7 @@ async def save_store_to_postgres() -> bool:
                     "corrections": merged_corrections,
                     "advances": merged_advances,
                     "ledger": merged_ledger,
+                    "auditLogs": merged_audits,
                     "_push_subscriptions": merged_subs,
                 }
                 record.version = max(record.version or 1, _store_version)
@@ -1030,7 +1226,7 @@ async def get_cloud_store_version():
 
 
 @router.post("/store")
-async def update_cloud_store(payload: SyncPushPayload, background_tasks: BackgroundTasks):
+async def update_cloud_store(payload: SyncPushPayload, request: Request, background_tasks: BackgroundTasks):
     """Atomically updates the cloud store and dispatches non-blocking background Web Push notifications."""
     global _store_cache, _store_version, _store_updated_at
     
@@ -1043,8 +1239,19 @@ async def update_cloud_store(payload: SyncPushPayload, background_tasks: Backgro
     # Pre-fetch latest from postgres if another instance/reboot occurred
     await load_store_from_postgres()
 
-    prev_orders = list(_store_cache.get("orders", []))
-    prev_tasks = list(_store_cache.get("tasks", []))
+    prev_store_snapshot = {
+        "orders": list(_store_cache.get("orders", [])),
+        "employees": list(_store_cache.get("employees", [])),
+        "tasks": list(_store_cache.get("tasks", [])),
+        "leaves": list(_store_cache.get("leaves", [])),
+        "advances": list(_store_cache.get("advances", [])),
+        "corrections": list(_store_cache.get("corrections", [])),
+        "complaints": list(_store_cache.get("complaints", [])),
+        "activeShifts": dict(_store_cache.get("activeShifts", {})),
+        "settings": dict(_store_cache.get("settings", {})),
+    }
+    prev_orders = prev_store_snapshot["orders"]
+    prev_tasks = prev_store_snapshot["tasks"]
     prev_leaves = list(_store_cache.get("leaves", []))
     prev_advances = list(_store_cache.get("advances", []))
     prev_corrections = list(_store_cache.get("corrections", []))
@@ -1132,10 +1339,22 @@ async def update_cloud_store(payload: SyncPushPayload, background_tasks: Backgro
         "ledger": merged_ledger,
         "complaints": merged_complaints,
         "roles": incoming.get("roles", _store_cache.get("roles", baseline["roles"])),
+        "auditLogs": _merge_audit_logs(_store_cache.get("auditLogs", []), incoming.get("auditLogs", [])),
         "deletedOrderIds": all_deleted_orders,
         "_push_subscriptions": _push_subscriptions,
     }
     _reconcile_active_shifts_and_attendance(merged)
+
+    forwarded_for = request.headers.get("x-forwarded-for", "")
+    client_ip = (forwarded_for.split(",")[0].strip() if forwarded_for else (request.client.host if request.client else "unknown"))
+    auto_audit_items = build_sync_audit_entries(
+        prev_store_snapshot,
+        merged,
+        ip_address=client_ip,
+        actor_fallback=payload.client_id or "Admin / Sync Client",
+    )
+    if auto_audit_items:
+        merged["auditLogs"] = _merge_audit_logs(merged.get("auditLogs", []), auto_audit_items)
 
     _store_cache = merged
     _store_version += 1

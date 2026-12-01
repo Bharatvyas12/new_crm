@@ -1,8 +1,9 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.schemas.employee import EmployeeCreate, EmployeeUpdate, EmployeeResponse
 from app.services.employee_service import EmployeeService
+from app.services.audit_service import AuditService
 from app.dependencies import require
 from app.models.user import User
 import uuid
@@ -25,11 +26,24 @@ async def list_employees(
 @router.post("/", response_model=EmployeeResponse)
 async def create_employee(
     data: EmployeeCreate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("directory.write.all")),
 ):
     service = EmployeeService(db)
-    return await service.create_employee(data, user.id)
+    emp = await service.create_employee(data, user.id)
+    await AuditService(db).log(
+        actor_user_id=user.id,
+        actor_label=user.email,
+        category="EMPLOYEE",
+        action="CREATE_EMPLOYEE",
+        entity_type="Employee",
+        entity_id=str(emp.id),
+        after=data.model_dump(mode="json"),
+        ip_address=request.client.host if request.client else "unknown",
+        details=f"Provisioned employee {emp.full_name} ({emp.employee_code}).",
+    )
+    return emp
 
 
 @router.get("/{employee_id}", response_model=EmployeeResponse)
@@ -46,19 +60,43 @@ async def get_employee(
 async def update_employee(
     employee_id: uuid.UUID,
     data: EmployeeUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("directory.write.all")),
 ):
     service = EmployeeService(db)
-    return await service.update_employee(employee_id, data)
+    emp = await service.update_employee(employee_id, data)
+    await AuditService(db).log(
+        actor_user_id=user.id,
+        actor_label=user.email,
+        category="EMPLOYEE",
+        action="UPDATE_EMPLOYEE",
+        entity_type="Employee",
+        entity_id=str(employee_id),
+        after=data.model_dump(exclude_unset=True, mode="json"),
+        ip_address=request.client.host if request.client else "unknown",
+        details=f"Updated employee profile {emp.full_name} ({emp.employee_code}).",
+    )
+    return emp
 
 
 @router.delete("/{employee_id}")
 async def deactivate_employee(
     employee_id: uuid.UUID,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("directory.write.all")),
 ):
     service = EmployeeService(db)
     await service.deactivate_employee(employee_id)
+    await AuditService(db).log(
+        actor_user_id=user.id,
+        actor_label=user.email,
+        category="EMPLOYEE",
+        action="DEACTIVATE_EMPLOYEE",
+        entity_type="Employee",
+        entity_id=str(employee_id),
+        ip_address=request.client.host if request.client else "unknown",
+        details=f"Deactivated employee ID {employee_id}.",
+    )
     return {"message": "Employee deactivated"}

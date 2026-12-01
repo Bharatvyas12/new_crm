@@ -1,8 +1,9 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.schemas.order import OrderCreate, OrderStatusUpdate, OrderResponse, PODRequest
 from app.services.order_service import OrderService
+from app.services.audit_service import AuditService
 from app.dependencies import require
 from app.models.user import User
 import uuid
@@ -55,22 +56,44 @@ async def get_order(
 @router.post("/{order_id}/broadcast")
 async def broadcast_order(
     order_id: uuid.UUID,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("orders.broadcast")),
 ):
     service = OrderService(db)
     order = await service.broadcast_order(order_id, user.id)
+    await AuditService(db).log(
+        actor_user_id=user.id,
+        actor_label=user.email,
+        category="ORDER",
+        action="BROADCAST_ORDER",
+        entity_type="Order",
+        entity_id=str(order.id),
+        ip_address=request.client.host if request.client else "unknown",
+        details=f"Broadcasted order {order.id} to active workforce pool.",
+    )
     return {"message": "Order broadcasted", "order_id": str(order.id)}
 
 
 @router.post("/{order_id}/claim")
 async def claim_order(
     order_id: uuid.UUID,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("orders.claim")),
 ):
     service = OrderService(db)
     claim = await service.claim_order(order_id, user.employee.id)
+    await AuditService(db).log(
+        actor_user_id=user.id,
+        actor_label=user.email,
+        category="ORDER",
+        action="ATOMIC_CLAIM",
+        entity_type="Order",
+        entity_id=str(order_id),
+        ip_address=request.client.host if request.client else "unknown",
+        details=f"Employee {user.full_name or user.email} acquired lock and claimed order.",
+    )
     return {"message": "Order claimed", "claim_id": str(claim.id)}
 
 

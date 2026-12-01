@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { parse, parseISO, isValid, format } from "date-fns";
-import type { ComplaintItem, LeaveRequest } from "@/lib/store";
+import type { ComplaintItem, LeaveRequest, AuditLogEntry } from "@/lib/store";
 
 export const UI_STRINGS = {
   EMPTY_VALUE: "—",
@@ -207,6 +207,49 @@ export function filterAndSortLeaves(
         (l.reason || "").toLowerCase().includes(q) ||
         (l.department || "").toLowerCase().includes(q) ||
         (l.leaveType || "").toLowerCase().includes(q);
+      if (!match) return false;
+    }
+    return true;
+  });
+}
+
+export function filterAuditLogs(
+  logs: AuditLogEntry[],
+  category: string,
+  rawQuery: string,
+  dateFrom?: string,
+  dateTo?: string
+): AuditLogEntry[] {
+  const q = rawQuery.trim().toLowerCase();
+  const cat = (category || "ALL").trim().toUpperCase();
+  const fromTs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : null;
+  const toTs = dateTo ? new Date(`${dateTo}T23:59:59.999`).getTime() : null;
+
+  const sorted = [...(logs || [])].sort(
+    (a, b) =>
+      getSortableTimestamp(b?.id, "aud-", b?.createdAt, b?.timestamp) -
+      getSortableTimestamp(a?.id, "aud-", a?.createdAt, a?.timestamp)
+  );
+
+  return sorted.filter((item) => {
+    if (!item) return false;
+    if (cat !== "ALL" && (item.category || "").toUpperCase() !== cat) return false;
+
+    if (fromTs || toTs) {
+      const parsed = parseCRMDate(item.createdAt || item.timestamp);
+      const ts = parsed ? parsed.getTime() : 0;
+      if (fromTs && (!ts || ts < fromTs)) return false;
+      if (toTs && (!ts || ts > toTs)) return false;
+    }
+
+    if (q) {
+      const match =
+        (item.actor || "").toLowerCase().includes(q) ||
+        (item.category || "").toLowerCase().includes(q) ||
+        (item.action || "").toLowerCase().includes(q) ||
+        (item.entity || "").toLowerCase().includes(q) ||
+        (item.details || "").toLowerCase().includes(q) ||
+        (item.ip || "").toLowerCase().includes(q);
       if (!match) return false;
     }
     return true;

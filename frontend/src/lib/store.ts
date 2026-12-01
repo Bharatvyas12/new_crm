@@ -424,8 +424,27 @@ export interface CRMStoreData {
   leaves: LeaveRequest[];
   complaints: ComplaintItem[];
   roles: RoleItem[];
+  auditLogs?: AuditLogEntry[];
   deletedOrderIds?: string[];
   deletedTaskIds?: string[];
+}
+
+export interface AuditLogEntry {
+  id: string;
+  actor: string;
+  category: string;
+  action: string;
+  entity: string;
+  entityType?: string;
+  entityId?: string;
+  before?: Record<string, unknown> | null;
+  after?: Record<string, unknown> | null;
+  ip: string;
+  details: string;
+  prevHash?: string;
+  entryHash?: string;
+  timestamp: string;
+  createdAt?: string;
 }
 
 // Clean baseline store data for clean real-time operational use
@@ -740,6 +759,7 @@ export const cleanBaselineStore: CRMStoreData = {
   leaves: [],
   complaints: [],
   roles: initialRoles,
+  auditLogs: [],
   deletedOrderIds: [],
 };
 
@@ -902,6 +922,7 @@ export const getCRMStore = (): CRMStoreData => {
         return rawSettings;
       })(),
       roles: parsed.roles || cleanBaselineStore.roles,
+      auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
       deletedOrderIds: Array.from(deletedSet),
     };
 
