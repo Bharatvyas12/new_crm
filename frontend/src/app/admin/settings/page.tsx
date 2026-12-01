@@ -2,10 +2,8 @@
 
 import React, { useState, useEffect } from "react";
 import {
-  Building2,
   MapPin,
   Clock,
-  Shield,
   Save,
   CheckCircle2,
   LocateFixed,
@@ -14,12 +12,23 @@ import {
   Mail,
   Store,
   RefreshCw,
-  Sliders,
   Check,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
-import { getCRMStore, updateShopSettingsInStore, resetCRMStoreToClean, subscribeToCRMStore, ShopSettings } from "@/lib/store";
+import {
+  getCRMStore,
+  updateShopSettingsInStore,
+  resetCRMStoreToClean,
+  subscribeToCRMStore,
+  ShopSettings,
+} from "@/lib/store";
+import { useToast } from "@/lib/providers/toast-provider";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { validateSettingsNumber } from "@/lib/ui-utils";
 
 export default function SettingsPage() {
+  const { showToast } = useToast();
   const [settings, setSettings] = useState<ShopSettings>({
     shopName: "Mahesh Enterprises (Tata Tiscon)",
     ownerName: "somesh sharma",
@@ -38,11 +47,83 @@ export default function SettingsPage() {
     lastUpdated: "Today",
   });
 
+  // Raw string buffers for numeric fields so invalid text like "10h" shows inline error instead of silently turning into NaN/0
+  const [numericDrafts, setNumericDrafts] = useState<Record<string, string>>({});
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [dirtyFields, setDirtyFields] = useState<Set<string>>(new Set());
+
   const [isDetectingLocation, setIsDetectingLocation] = useState(false);
   const [gpsAccuracyM, setGpsAccuracyM] = useState<number | null>(null);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"SHOP_PROFILE" | "GEOFENCE" | "TIMINGS">("SHOP_PROFILE");
   const [pasteInput, setPasteInput] = useState("");
+  const [confirmModal, setConfirmModal] = useState<"SAVE" | "RESET_SANDBOX" | "RESET_CLOUD" | null>(null);
+  const [showAdvancedRules, setShowAdvancedRules] = useState(true);
+  const [autoExcessDeduction, setAutoExcessDeduction] = useState(true);
+
+  const markDirty = (field: string) => {
+    setDirtyFields((prev) => {
+      const next = new Set(prev);
+      next.add(field);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      const store = getCRMStore();
+      if (store && store.settings) {
+        setSettings(store.settings);
+      }
+    });
+    const unsub = subscribeToCRMStore(() => {
+      const updated = getCRMStore();
+      if (updated && updated.settings) {
+        setSettings(updated.settings);
+      }
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
+
+  const handleNumericChange = (
+    key: keyof ShopSettings,
+    rawVal: string,
+    min: number,
+    max: number,
+    label: string,
+    allowFloat = false
+  ) => {
+    setNumericDrafts((prev) => ({ ...prev, [key]: rawVal }));
+    markDirty(key);
+
+    const res = validateSettingsNumber(rawVal, min, max, label, allowFloat);
+    if (!res.valid) {
+      setFieldErrors((prev) => ({ ...prev, [key]: res.error || "Invalid number" }));
+      return;
+    }
+
+    setFieldErrors((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setSettings((prev) => ({ ...prev, [key]: res.value }));
+  };
+
+  const getNumericInputValue = (key: keyof ShopSettings, fallback: number) => {
+    if (numericDrafts[key] !== undefined) return numericDrafts[key];
+    return String(settings[key] ?? fallback);
+  };
+
+  const dirtyBorderClass = (field: string) => {
+    if (fieldErrors[field]) return "border-red-500 ring-1 ring-red-200";
+    if (dirtyFields.has(field)) return "border-blue-400 ring-1 ring-blue-200";
+    return "border-slate-200";
+  };
 
   const handleApplyPastedCoords = () => {
     if (!pasteInput.trim()) return;
@@ -50,37 +131,21 @@ export default function SettingsPage() {
     if (match) {
       const lat = parseFloat(parseFloat(match[1]).toFixed(6));
       const lng = parseFloat(parseFloat(match[2]).toFixed(6));
-      setSettings((prev) => ({
-        ...prev,
-        latitude: lat,
-        longitude: lng,
-      }));
+      if (lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+        showToast("⚠️ Coordinates out of valid GPS range (-90..90, -180..180).", { type: "error" });
+        return;
+      }
+      setSettings((prev) => ({ ...prev, latitude: lat, longitude: lng }));
+      setNumericDrafts((prev) => ({ ...prev, latitude: String(lat), longitude: String(lng) }));
       setGpsAccuracyM(2);
       updateShopSettingsInStore({ latitude: lat, longitude: lng });
       setPasteInput("");
       showToast(`✓ Pinpoint coordinates locked: ${lat}, ${lng} & Saved!`);
     } else {
-      alert("Please paste valid coordinates (e.g. 26.892485, 74.768920) or Google Maps link.");
+      showToast("⚠️ Please paste valid coordinates (e.g. 26.892485, 74.768920) or Google Maps link.", {
+        type: "error",
+      });
     }
-  };
-
-  useEffect(() => {
-    const store = getCRMStore();
-    if (store && store.settings) {
-      setSettings(store.settings);
-    }
-    const unsub = subscribeToCRMStore(() => {
-      const updated = getCRMStore();
-      if (updated && updated.settings) {
-        setSettings(updated.settings);
-      }
-    });
-    return () => unsub();
-  }, []);
-
-  const showToast = (msg: string) => {
-    setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3500);
   };
 
   // 1-CLICK REAL HIGH-ACCURACY GPS DETECTION
@@ -88,7 +153,7 @@ export default function SettingsPage() {
     setIsDetectingLocation(true);
 
     if (!navigator.geolocation) {
-      alert("Geolocation is not supported by your browser");
+      showToast("⚠️ Geolocation is not supported by your browser.", { type: "error" });
       setIsDetectingLocation(false);
       return;
     }
@@ -99,15 +164,11 @@ export default function SettingsPage() {
         const lng = parseFloat(pos.coords.longitude.toFixed(6));
         const acc = Math.round(pos.coords.accuracy);
 
-        setSettings((prev) => ({
-          ...prev,
-          latitude: lat,
-          longitude: lng,
-        }));
+        setSettings((prev) => ({ ...prev, latitude: lat, longitude: lng }));
+        setNumericDrafts((prev) => ({ ...prev, latitude: String(lat), longitude: String(lng) }));
         setGpsAccuracyM(acc);
         setIsDetectingLocation(false);
 
-        // Auto-save to store
         updateShopSettingsInStore({ latitude: lat, longitude: lng });
         showToast(`✓ Shop GPS Locked: ${lat}, ${lng} (Accuracy: ±${acc}m) & Saved!`);
       },
@@ -115,34 +176,85 @@ export default function SettingsPage() {
         setIsDetectingLocation(false);
         let msg = "Could not detect GPS location.";
         if (error.code === error.PERMISSION_DENIED) {
-          msg = "Location permission denied. Please allow Location/GPS access in your browser or phone settings.";
+          msg = "Location permission denied. Allow Location access in browser settings.";
         } else if (error.code === error.TIMEOUT) {
-          msg = "GPS request timed out. Please turn on device Location with High Accuracy and retry.";
+          msg = "GPS request timed out. Enable High Accuracy Location and retry.";
         } else if (error.code === error.POSITION_UNAVAILABLE) {
-          msg = "GPS position unavailable. Please ensure GPS is enabled on this device.";
+          msg = "GPS position unavailable on this device.";
         }
-        alert(`⚠️ GPS Detection Error:\n${msg}\n\nYou can also enter the exact Latitude and Longitude coordinates manually below.`);
-        showToast(`⚠️ GPS detection failed: ${msg}`);
+        showToast(`⚠️ GPS detection failed: ${msg}`, { type: "error", duration: 6000 });
       },
       { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
     );
   };
 
-  const handleSaveSettings = (e: React.FormEvent) => {
+  const handleSaveRequest = (e: React.FormEvent) => {
     e.preventDefault();
-    updateShopSettingsInStore(settings);
-    showToast("Shop profile & geofence settings saved successfully!");
+    if (Object.keys(fieldErrors).length > 0) {
+      showToast("⚠️ Please fix highlighted validation errors before saving.", { type: "error" });
+      return;
+    }
+    setConfirmModal("SAVE");
+  };
+
+  const handleConfirmedModalAction = async () => {
+    if (confirmModal === "SAVE") {
+      updateShopSettingsInStore(settings);
+      setDirtyFields(new Set());
+      setNumericDrafts({});
+      setConfirmModal(null);
+      showToast("✓ Shop profile & geofence settings saved successfully!");
+    } else if (confirmModal === "RESET_SANDBOX") {
+      resetCRMStoreToClean();
+      setConfirmModal(null);
+      window.location.reload();
+    } else if (confirmModal === "RESET_CLOUD") {
+      setConfirmModal(null);
+      try {
+        const res = await fetch("https://new-crm-c339.onrender.com/api/v1/sync/reset", {
+          method: "POST",
+        });
+        if (res.ok) {
+          resetCRMStoreToClean();
+          showToast("✓ Cloud and local database reset to clean state!");
+          setTimeout(() => window.location.reload(), 800);
+          return;
+        }
+      } catch {}
+      resetCRMStoreToClean();
+      showToast("✓ Local database reset to clean state!");
+    }
   };
 
   return (
     <div className="space-y-6">
-      {/* Toast */}
-      {toastMessage && (
-        <div className="fixed top-6 right-6 z-50 bg-slate-900 text-white px-5 py-3 rounded-2xl shadow-xl border border-slate-700 flex items-center gap-3 animate-in fade-in slide-in-from-top-4">
-          <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
-          <span className="text-sm font-medium">{toastMessage}</span>
-        </div>
-      )}
+      <ConfirmDialog
+        open={confirmModal !== null}
+        title={
+          confirmModal === "SAVE"
+            ? "Save Business Settings?"
+            : confirmModal === "RESET_SANDBOX"
+            ? "Reset Sandbox Data?"
+            : "Reset All Cloud & Local Data?"
+        }
+        description={
+          confirmModal === "SAVE"
+            ? "Are you sure you want to apply and sync these shop profile, geofence, and shift policy changes across all staff devices?"
+            : confirmModal === "RESET_SANDBOX"
+            ? "Reset CRM database to fresh testing sandbox defaults? All test records will be cleaned."
+            : "Are you sure you want to reset all CRM test data (tasks, orders, advances, shifts) to clean empty state across cloud and local devices?"
+        }
+        confirmLabel={
+          confirmModal === "SAVE"
+            ? "Save & Sync"
+            : confirmModal === "RESET_SANDBOX"
+            ? "Reset Sandbox"
+            : "Reset All Data"
+        }
+        variant={confirmModal === "SAVE" ? "primary" : "danger"}
+        onConfirm={handleConfirmedModalAction}
+        onCancel={() => setConfirmModal(null)}
+      />
 
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -155,49 +267,50 @@ export default function SettingsPage() {
         <div className="flex items-center gap-2.5 self-start sm:self-auto">
           <button
             type="button"
-            onClick={() => {
-              if (confirm("Reset CRM database to fresh testing sandbox defaults? All test records will be cleaned.")) {
-                resetCRMStoreToClean();
-                window.location.reload();
-              }
-            }}
-            className="flex items-center gap-1.5 px-4 py-2.5 border border-red-200 hover:bg-red-50 text-red-700 rounded-xl text-xs font-bold transition-colors cursor-pointer"
+            onClick={() => setConfirmModal("RESET_SANDBOX")}
+            className="flex items-center gap-1.5 px-4 py-2.5 border border-red-200 hover:bg-red-50 text-red-700 rounded-xl text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 cursor-pointer"
             title="Wipe test data and reset to fresh baseline"
           >
-            <RefreshCw size={14} />
+            <RefreshCw size={14} aria-hidden="true" />
             <span>Reset Test Data</span>
           </button>
 
           <button
-            onClick={handleSaveSettings}
-            className="flex items-center justify-center gap-2 px-5 py-2.5 bg-[#1a73e8] hover:bg-blue-700 text-white rounded-xl text-sm font-semibold shadow-xs transition-colors cursor-pointer"
+            type="button"
+            onClick={handleSaveRequest}
+            className="flex items-center justify-center gap-2 px-5 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-xl text-sm font-semibold shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
           >
-            <Save size={18} />
+            <Save size={18} aria-hidden="true" />
             <span>Save All Settings</span>
           </button>
         </div>
       </div>
 
       {/* Navigation Tabs */}
-      <div className="flex items-center gap-2 border-b border-slate-200 pb-3">
-        {[
-          { id: "SHOP_PROFILE", label: "Shop Profile & Details", icon: Store },
-          { id: "GEOFENCE", label: "1-Tap GPS Geofence", icon: MapPin },
-          { id: "TIMINGS", label: "Shift Timings & Policies", icon: Clock },
-        ].map((tab) => {
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3" role="tablist" aria-label="Settings sections">
+        {(
+          [
+            { id: "SHOP_PROFILE", label: "Shop Profile & Details", icon: Store },
+            { id: "GEOFENCE", label: "1-Tap GPS Geofence", icon: MapPin },
+            { id: "TIMINGS", label: "Shift Timings & Policies", icon: Clock },
+          ] as const
+        ).map((tab) => {
           const Icon = tab.icon;
           const isActive = activeTab === tab.id;
           return (
             <button
               key={tab.id}
-              onClick={() => setActiveTab(tab.id as any)}
-              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              onClick={() => setActiveTab(tab.id)}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer ${
                 isActive
-                  ? "bg-[#1a73e8] text-white shadow-xs"
+                  ? "bg-primary text-primary-foreground shadow-xs"
                   : "bg-white text-slate-600 hover:text-slate-900 hover:bg-slate-100"
               }`}
             >
-              <Icon size={16} />
+              <Icon size={16} aria-hidden="true" />
               <span>{tab.label}</span>
             </button>
           );
@@ -205,7 +318,7 @@ export default function SettingsPage() {
       </div>
 
       {/* Form Content */}
-      <form onSubmit={handleSaveSettings} className="space-y-6">
+      <form onSubmit={handleSaveRequest} className="space-y-6">
         {/* TAB 1: SHOP & BUSINESS PROFILE */}
         {activeTab === "SHOP_PROFILE" && (
           <div className="bg-white border border-slate-200 rounded-3xl p-6 sm:p-7 shadow-xs space-y-5">
@@ -223,58 +336,100 @@ export default function SettingsPage() {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
               <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-700">Shop / Business Name *</label>
+                <label htmlFor="settings-shop-name" className="text-xs font-bold text-slate-700">
+                  Shop / Business Name *
+                </label>
                 <input
+                  id="settings-shop-name"
                   type="text"
                   required
                   value={settings.shopName}
-                  onChange={(e) => setSettings({ ...settings, shopName: e.target.value })}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-bold focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                  onChange={(e) => {
+                    markDirty("shopName");
+                    setSettings({ ...settings, shopName: e.target.value });
+                  }}
+                  className={`w-full bg-slate-50 border ${dirtyBorderClass(
+                    "shopName"
+                  )} rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-bold focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary`}
                 />
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-700">Owner / Manager Name *</label>
+                <label htmlFor="settings-owner-name" className="text-xs font-bold text-slate-700">
+                  Owner / Manager Name *
+                </label>
                 <input
+                  id="settings-owner-name"
                   type="text"
                   required
                   value={settings.ownerName}
-                  onChange={(e) => setSettings({ ...settings, ownerName: e.target.value })}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-semibold focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                  onChange={(e) => {
+                    markDirty("ownerName");
+                    setSettings({ ...settings, ownerName: e.target.value });
+                  }}
+                  className={`w-full bg-slate-50 border ${dirtyBorderClass(
+                    "ownerName"
+                  )} rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-semibold focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary`}
                 />
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
-                  <Phone size={14} className="text-slate-400" /> Official Contact Phone
+                <label
+                  htmlFor="settings-phone"
+                  className="text-xs font-bold text-slate-700 flex items-center gap-1.5"
+                >
+                  <Phone size={14} className="text-slate-400" aria-hidden="true" /> Official Contact Phone
                 </label>
                 <input
+                  id="settings-phone"
                   type="tel"
                   value={settings.phone}
-                  onChange={(e) => setSettings({ ...settings, phone: e.target.value })}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-mono focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                  onChange={(e) => {
+                    markDirty("phone");
+                    setSettings({ ...settings, phone: e.target.value });
+                  }}
+                  className={`w-full bg-slate-50 border ${dirtyBorderClass(
+                    "phone"
+                  )} rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-mono focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary`}
                 />
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
-                  <Mail size={14} className="text-slate-400" /> Official Email Address
+                <label
+                  htmlFor="settings-email"
+                  className="text-xs font-bold text-slate-700 flex items-center gap-1.5"
+                >
+                  <Mail size={14} className="text-slate-400" aria-hidden="true" /> Official Email Address
                 </label>
                 <input
+                  id="settings-email"
                   type="email"
                   value={settings.email}
-                  onChange={(e) => setSettings({ ...settings, email: e.target.value })}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                  onChange={(e) => {
+                    markDirty("email");
+                    setSettings({ ...settings, email: e.target.value });
+                  }}
+                  className={`w-full bg-slate-50 border ${dirtyBorderClass(
+                    "email"
+                  )} rounded-xl px-3.5 py-2.5 text-sm text-slate-900 focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary`}
                 />
               </div>
 
               <div className="sm:col-span-2 space-y-1.5">
-                <label className="text-xs font-bold text-slate-700">Physical Shop Address & Location</label>
+                <label htmlFor="settings-address" className="text-xs font-bold text-slate-700">
+                  Physical Shop Address & Location
+                </label>
                 <textarea
+                  id="settings-address"
                   rows={2}
                   value={settings.address}
-                  onChange={(e) => setSettings({ ...settings, address: e.target.value })}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                  onChange={(e) => {
+                    markDirty("address");
+                    setSettings({ ...settings, address: e.target.value });
+                  }}
+                  className={`w-full bg-slate-50 border ${dirtyBorderClass(
+                    "address"
+                  )} rounded-xl px-3.5 py-2.5 text-sm text-slate-900 focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary`}
                 />
               </div>
             </div>
@@ -287,32 +442,30 @@ export default function SettingsPage() {
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
               <div>
                 <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                  <MapPin className="text-[#1a73e8]" /> Shop GPS Coordinates & Geofence Boundary
+                  <MapPin className="text-primary" aria-hidden="true" /> Shop GPS Coordinates & Geofence Boundary
                 </h3>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  Owner doesn't need to manually type coordinates. Click the button while sitting in the shop to auto-detect!
+                  Owner doesn&apos;t need to manually type coordinates. Click the button while sitting in the shop to auto-detect!
                 </p>
               </div>
 
-              {/* 1-TAP GPS DETECT BUTTON */}
               <button
                 type="button"
                 onClick={handleAutoDetectLocation}
                 disabled={isDetectingLocation}
-                className="flex items-center gap-2 px-5 py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl text-xs font-bold shadow-md transition-all cursor-pointer self-start sm:self-auto shrink-0"
+                className="flex items-center gap-2 px-5 py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl text-xs font-bold shadow-md transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 cursor-pointer self-start sm:self-auto shrink-0"
               >
-                <LocateFixed className={`w-4 h-4 ${isDetectingLocation ? "animate-spin" : ""}`} />
+                <LocateFixed className={`w-4 h-4 ${isDetectingLocation ? "animate-spin" : ""}`} aria-hidden="true" />
                 <span>
                   {isDetectingLocation ? "Detecting GPS Position..." : "📍 Auto-Detect Current Shop Location"}
                 </span>
               </button>
             </div>
 
-            {/* Live GPS Lock Display Card */}
             <div className="p-5 rounded-2xl bg-gradient-to-br from-emerald-50 to-teal-50 border border-emerald-200 space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-extrabold text-emerald-900 uppercase tracking-wider flex items-center gap-1.5">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600" /> Active Shop GPS Geofence Lock
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600" aria-hidden="true" /> Active Shop GPS Geofence Lock
                 </span>
                 {gpsAccuracyM && (
                   <span className="text-[11px] font-mono text-emerald-800 bg-emerald-100 px-2.5 py-0.5 rounded-full font-bold">
@@ -344,18 +497,18 @@ export default function SettingsPage() {
                   href={`https://www.google.com/maps?q=${settings.latitude},${settings.longitude}`}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="font-bold text-emerald-700 hover:text-emerald-900 underline flex items-center gap-1 cursor-pointer"
+                  className="font-bold text-emerald-700 hover:text-emerald-900 underline flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 rounded cursor-pointer"
                 >
                   📍 Open Pin in Google Maps ↗
                 </a>
               </div>
             </div>
 
-            {/* 1-Tap Verified Shop Roof Preset for Mahesh Enterprises / Tata Tiscon */}
+            {/* 1-Tap Verified Shop Roof Preset */}
             <div className="p-4 bg-gradient-to-r from-amber-50 to-orange-50 border-2 border-amber-300 rounded-2xl space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-amber-950 flex items-center gap-1.5">
-                  <Store size={15} className="text-amber-600" />
+                  <Store size={15} className="text-amber-600" aria-hidden="true" />
                   महेश स्टील्स (Tata Tiscon, कुचामन रोड) — 1-क्लिक वेरिफाइड पिनपॉइंट काउंटर लॉक
                 </span>
                 <span className="text-[10px] bg-amber-200 text-amber-900 font-extrabold px-2 py-0.5 rounded-full">
@@ -363,7 +516,7 @@ export default function SettingsPage() {
                 </span>
               </div>
               <p className="text-xs text-amber-900 leading-relaxed">
-                यह आपके मैप में दिख रही असली <strong>"Tata Tiscon Mahesh Steels"</strong> दुकान की छत/काउंटर का 100% सटीक पिन है (सड़क वाला लाल डॉट नहीं):
+                यह आपके मैप में दिख रही असली <strong>&ldquo;Tata Tiscon Mahesh Steels&rdquo;</strong> दुकान की छत/काउंटर का 100% सटीक पिन है:
               </p>
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-1">
                 <div className="font-mono text-xs font-bold text-amber-950 bg-white/80 border border-amber-200 px-3 py-2 rounded-xl">
@@ -373,53 +526,56 @@ export default function SettingsPage() {
                   type="button"
                   onClick={() => {
                     const lat = 26.892728;
-                    const lng = 74.769150;
+                    const lng = 74.76915;
                     setSettings((prev) => ({
                       ...prev,
                       shopName: "Mahesh Enterprises (Tata Tiscon)",
                       latitude: lat,
                       longitude: lng,
                     }));
+                    setNumericDrafts((prev) => ({ ...prev, latitude: String(lat), longitude: String(lng) }));
                     setGpsAccuracyM(1);
-                    updateShopSettingsInStore({ shopName: "Mahesh Enterprises (Tata Tiscon)", latitude: lat, longitude: lng });
+                    updateShopSettingsInStore({
+                      shopName: "Mahesh Enterprises (Tata Tiscon)",
+                      latitude: lat,
+                      longitude: lng,
+                    });
                     showToast("✓ Mahesh Enterprises (Tata Tiscon) exact roof locked & Synced!");
                   }}
-                  className="px-5 py-2.5 bg-amber-600 hover:bg-amber-700 active:scale-95 text-white rounded-xl text-xs font-bold transition-all shadow-xs shrink-0 cursor-pointer flex items-center justify-center gap-1.5"
+                  className="px-5 py-2.5 bg-amber-600 hover:bg-amber-700 active:scale-95 text-white rounded-xl text-xs font-bold transition-all shadow-xs shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-700 cursor-pointer flex items-center justify-center gap-1.5"
                 >
-                  <Check size={14} />
+                  <Check size={14} aria-hidden="true" />
                   <span>Lock Mahesh Steels Exact Roof (1-Tap)</span>
                 </button>
               </div>
             </div>
 
-            {/* Quick Paste 100% Pinpoint Tool */}
+            {/* Quick Paste Tool */}
             <div className="p-4 bg-gradient-to-r from-blue-50 to-indigo-50 border-2 border-blue-200 rounded-2xl space-y-2.5">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-blue-900 flex items-center gap-1.5">
-                  <Sparkles size={14} className="text-blue-600" />
+                <label htmlFor="paste-coords-input" className="text-xs font-bold text-blue-900 flex items-center gap-1.5">
+                  <Sparkles size={14} className="text-blue-600" aria-hidden="true" />
                   100% पिनपॉइंट (Pinpoint) लोकेशन — Google Maps से सीधे पेस्ट करें
-                </span>
+                </label>
                 <span className="text-[10px] bg-blue-100 text-blue-800 font-extrabold px-2 py-0.5 rounded-full">
                   Zero Error
                 </span>
               </div>
-              <p className="text-xs text-blue-800 leading-relaxed">
-                यदि इनडोर छत के कारण ऑटो-डिटेक्ट थोड़ा आगे-पीछे दिखे, तो Google Maps में अपनी दुकान (Tata Tiscon / महेश स्टील्स) की छत पर <strong>Long Press (दबाकर रखें)</strong> या <strong>Right-Click</strong> करें और 2 नंबर कॉपी करके यहाँ पेस्ट करें:
-              </p>
               <div className="flex flex-col sm:flex-row gap-2">
                 <input
+                  id="paste-coords-input"
                   type="text"
                   placeholder="उदा. 26.892485, 74.768920 या Google Maps लिंक पेस्ट करें..."
                   value={pasteInput}
                   onChange={(e) => setPasteInput(e.target.value)}
-                  className="flex-1 bg-white border border-blue-300 rounded-xl px-3.5 py-2.5 text-xs font-mono font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                  className="flex-1 bg-white border border-blue-300 rounded-xl px-3.5 py-2.5 text-xs font-mono font-bold text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                 />
                 <button
                   type="button"
                   onClick={handleApplyPastedCoords}
-                  className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white rounded-xl text-xs font-bold transition-all shadow-xs shrink-0 cursor-pointer flex items-center justify-center gap-1.5"
+                  className="px-5 py-2.5 bg-primary hover:bg-primary/90 active:scale-95 text-primary-foreground rounded-xl text-xs font-bold transition-all shadow-xs shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer flex items-center justify-center gap-1.5"
                 >
-                  <MapPin size={13} />
+                  <MapPin size={13} aria-hidden="true" />
                   <span>Apply & Lock Pin</span>
                 </button>
               </div>
@@ -428,62 +584,92 @@ export default function SettingsPage() {
             {/* Geofence Parameters */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
               <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-700">Latitude</label>
+                <label htmlFor="settings-latitude" className="text-xs font-bold text-slate-700">
+                  Latitude
+                </label>
                 <input
-                  type="number"
-                  step="any"
-                  value={settings.latitude}
-                  onChange={(e) => setSettings({ ...settings, latitude: parseFloat(e.target.value) || 0 })}
-                  onBlur={() => {
-                    updateShopSettingsInStore({ latitude: settings.latitude });
-                    showToast("✓ Latitude updated & saved!");
-                  }}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-mono font-bold text-slate-900 focus:bg-white"
+                  id="settings-latitude"
+                  type="text"
+                  inputMode="decimal"
+                  value={getNumericInputValue("latitude", 26.893062)}
+                  onChange={(e) =>
+                    handleNumericChange("latitude", e.target.value, -90, 90, "Latitude", true)
+                  }
+                  aria-invalid={Boolean(fieldErrors.latitude)}
+                  className={`w-full bg-slate-50 border ${dirtyBorderClass(
+                    "latitude"
+                  )} rounded-xl px-3 py-2 text-xs font-mono font-bold text-slate-900 focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary`}
                 />
+                {fieldErrors.latitude && (
+                  <p className="text-[11px] text-red-600 font-medium" role="alert">
+                    {fieldErrors.latitude}
+                  </p>
+                )}
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-700">Longitude</label>
+                <label htmlFor="settings-longitude" className="text-xs font-bold text-slate-700">
+                  Longitude
+                </label>
                 <input
-                  type="number"
-                  step="any"
-                  value={settings.longitude}
-                  onChange={(e) => setSettings({ ...settings, longitude: parseFloat(e.target.value) || 0 })}
-                  onBlur={() => {
-                    updateShopSettingsInStore({ longitude: settings.longitude });
-                    showToast("✓ Longitude updated & saved!");
-                  }}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-mono font-bold text-slate-900 focus:bg-white"
+                  id="settings-longitude"
+                  type="text"
+                  inputMode="decimal"
+                  value={getNumericInputValue("longitude", 74.76912)}
+                  onChange={(e) =>
+                    handleNumericChange("longitude", e.target.value, -180, 180, "Longitude", true)
+                  }
+                  aria-invalid={Boolean(fieldErrors.longitude)}
+                  className={`w-full bg-slate-50 border ${dirtyBorderClass(
+                    "longitude"
+                  )} rounded-xl px-3 py-2 text-xs font-mono font-bold text-slate-900 focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary`}
                 />
+                {fieldErrors.longitude && (
+                  <p className="text-[11px] text-red-600 font-medium" role="alert">
+                    {fieldErrors.longitude}
+                  </p>
+                )}
               </div>
 
               <div className="space-y-1.5 sm:col-span-3 lg:col-span-1">
                 <div className="flex items-center justify-between">
-                  <label className="text-xs font-bold text-slate-700">Custom Geofence Radius (Meters)</label>
+                  <label htmlFor="settings-radius" className="text-xs font-bold text-slate-700">
+                    Custom Geofence Radius (Meters)
+                  </label>
                   <span className="text-[11px] font-mono text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
                     {settings.geofenceRadiusM}m Lock
                   </span>
                 </div>
                 <div className="relative">
                   <input
-                    type="number"
-                    min="5"
-                    max="1000"
-                    step="1"
-                    value={settings.geofenceRadiusM}
-                    onChange={(e) => setSettings({ ...settings, geofenceRadiusM: Math.max(1, parseInt(e.target.value) || 0) })}
-                    onBlur={() => {
-                      updateShopSettingsInStore({ geofenceRadiusM: settings.geofenceRadiusM });
-                      showToast("✓ Geofence radius updated & saved!");
-                    }}
-                    placeholder="Enter precise radius (e.g. 10, 15, 25, 40)"
-                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 text-xs font-mono font-bold text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 pr-16"
+                    id="settings-radius"
+                    type="text"
+                    inputMode="numeric"
+                    value={getNumericInputValue("geofenceRadiusM", 10)}
+                    onChange={(e) =>
+                      handleNumericChange(
+                        "geofenceRadiusM",
+                        e.target.value,
+                        5,
+                        1000,
+                        "Geofence Radius"
+                      )
+                    }
+                    aria-invalid={Boolean(fieldErrors.geofenceRadiusM)}
+                    placeholder="Enter precise radius (e.g. 10, 15, 25)"
+                    className={`w-full bg-slate-50 border ${dirtyBorderClass(
+                      "geofenceRadiusM"
+                    )} rounded-xl px-3.5 py-2 text-xs font-mono font-bold text-slate-900 focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 pr-16`}
                   />
                   <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400 font-mono pointer-events-none">
                     meters
                   </span>
                 </div>
-                {/* Quick Presets for 1-click convenience */}
+                {fieldErrors.geofenceRadiusM && (
+                  <p className="text-[11px] text-red-600 font-medium" role="alert">
+                    {fieldErrors.geofenceRadiusM}
+                  </p>
+                )}
                 <div className="flex flex-wrap items-center gap-1 pt-1">
                   <span className="text-[10px] text-slate-400 font-medium">Presets:</span>
                   {[10, 15, 25, 40, 60, 100].map((preset) => (
@@ -492,10 +678,16 @@ export default function SettingsPage() {
                       type="button"
                       onClick={() => {
                         setSettings({ ...settings, geofenceRadiusM: preset });
+                        setNumericDrafts((prev) => ({ ...prev, geofenceRadiusM: String(preset) }));
+                        setFieldErrors((prev) => {
+                          const next = { ...prev };
+                          delete next.geofenceRadiusM;
+                          return next;
+                        });
                         updateShopSettingsInStore({ geofenceRadiusM: preset });
                         showToast(`✓ Radius set to ${preset}m & saved!`);
                       }}
-                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold font-mono transition-all cursor-pointer ${
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold font-mono transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 cursor-pointer ${
                         settings.geofenceRadiusM === preset
                           ? "bg-emerald-600 text-white shadow-2xs"
                           : "bg-slate-100 text-slate-600 hover:bg-slate-200"
@@ -505,9 +697,6 @@ export default function SettingsPage() {
                     </button>
                   ))}
                 </div>
-                <p className="text-[10px] text-slate-400 pt-0.5 leading-tight">
-                  Type any exact custom meters for high-precision GPS boundary. Staff must be within this distance to check in.
-                </p>
               </div>
             </div>
           </div>
@@ -516,121 +705,224 @@ export default function SettingsPage() {
         {/* TAB 3: SHIFT TIMINGS & POLICIES */}
         {activeTab === "TIMINGS" && (
           <div className="bg-white border border-slate-200 rounded-3xl p-6 sm:p-7 shadow-xs space-y-5">
-            <div className="border-b border-slate-100 pb-4">
-              <h3 className="text-base font-bold text-slate-900">Shift Timings & Work Hour Rules</h3>
-              <p className="text-xs text-slate-600 mt-0.5">
-                Configure daily shift thresholds, grace periods, and dynamic QR rotation.
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-700">Shift Start Time</label>
-                <input
-                  type="time"
-                  value={settings.shiftStart}
-                  onChange={(e) => setSettings({ ...settings, shiftStart: e.target.value })}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-mono font-bold focus:bg-white"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-700">Shift End Time</label>
-                <input
-                  type="time"
-                  value={settings.shiftEnd}
-                  onChange={(e) => setSettings({ ...settings, shiftEnd: e.target.value })}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-mono font-bold focus:bg-white"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-700">Daily Required Work Hours</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={16}
-                  value={settings.requiredDailyHours}
-                  onChange={(e) => setSettings({ ...settings, requiredDailyHours: Number(e.target.value) })}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-mono font-bold focus:bg-white"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-bold text-slate-700">Allowed Break Duration (Minutes)</label>
-                  <span className="text-[10px] text-amber-700 font-bold bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
-                    Auto Excess Deduction
-                  </span>
-                </div>
-                <input
-                  type="number"
-                  min={0}
-                  max={240}
-                  value={settings.allowedBreakMinutes ?? 60}
-                  onChange={(e) => setSettings({ ...settings, allowedBreakMinutes: Math.max(0, Number(e.target.value) || 0) })}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-mono font-bold focus:bg-white"
-                />
-                <p className="text-[10px] text-slate-400">
-                  Excess break taken beyond this limit will be automatically deducted from employee daily working hours.
+            <div className="flex items-center justify-between border-b border-slate-100 pb-4">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Shift Timings & Work Hour Rules</h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Configure daily shift thresholds, grace periods, and dynamic QR rotation.
                 </p>
               </div>
-
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-700">Late Check-in Grace Period (Minutes)</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={60}
-                  value={settings.gracePeriodMinutes}
-                  onChange={(e) => setSettings({ ...settings, gracePeriodMinutes: Number(e.target.value) })}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-mono font-bold focus:bg-white"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-700">Shop Dynamic QR Rotation (Seconds)</label>
-                <input
-                  type="number"
-                  min={15}
-                  max={300}
-                  value={settings.qrRotationSeconds}
-                  onChange={(e) => setSettings({ ...settings, qrRotationSeconds: Number(e.target.value) })}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-mono font-bold focus:bg-white"
-                />
-              </div>
+              <button
+                type="button"
+                aria-expanded={showAdvancedRules}
+                onClick={() => setShowAdvancedRules((v) => !v)}
+                className="inline-flex items-center gap-1 text-xs font-bold text-slate-600 hover:text-slate-900 bg-slate-100 px-3 py-1.5 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
+              >
+                <span>{showAdvancedRules ? "Collapse Panel" : "Expand Panel"}</span>
+                {showAdvancedRules ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+              </button>
             </div>
+
+            {showAdvancedRules && (
+              <div className="space-y-5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+                  <div className="space-y-1.5">
+                    <label htmlFor="settings-shift-start" className="text-xs font-bold text-slate-700">
+                      Shift Start Time
+                    </label>
+                    <input
+                      id="settings-shift-start"
+                      type="time"
+                      value={settings.shiftStart}
+                      onChange={(e) => {
+                        markDirty("shiftStart");
+                        setSettings({ ...settings, shiftStart: e.target.value });
+                      }}
+                      className={`w-full bg-slate-50 border ${dirtyBorderClass(
+                        "shiftStart"
+                      )} rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-mono font-bold focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary`}
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="settings-shift-end" className="text-xs font-bold text-slate-700">
+                      Shift End Time
+                    </label>
+                    <input
+                      id="settings-shift-end"
+                      type="time"
+                      value={settings.shiftEnd}
+                      onChange={(e) => {
+                        markDirty("shiftEnd");
+                        setSettings({ ...settings, shiftEnd: e.target.value });
+                      }}
+                      className={`w-full bg-slate-50 border ${dirtyBorderClass(
+                        "shiftEnd"
+                      )} rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-mono font-bold focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary`}
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="settings-daily-hours" className="text-xs font-bold text-slate-700">
+                      Daily Required Work Hours
+                    </label>
+                    <input
+                      id="settings-daily-hours"
+                      type="text"
+                      inputMode="numeric"
+                      value={getNumericInputValue("requiredDailyHours", 12)}
+                      onChange={(e) =>
+                        handleNumericChange(
+                          "requiredDailyHours",
+                          e.target.value,
+                          1,
+                          16,
+                          "Daily Required Work Hours"
+                        )
+                      }
+                      aria-invalid={Boolean(fieldErrors.requiredDailyHours)}
+                      className={`w-full bg-slate-50 border ${dirtyBorderClass(
+                        "requiredDailyHours"
+                      )} rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-mono font-bold focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary`}
+                    />
+                    {fieldErrors.requiredDailyHours && (
+                      <p className="text-[11px] text-red-600 font-medium" role="alert">
+                        {fieldErrors.requiredDailyHours}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label htmlFor="settings-break-mins" className="text-xs font-bold text-slate-700">
+                        Allowed Break Duration (Minutes)
+                      </label>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={autoExcessDeduction}
+                        aria-label="Toggle auto excess break deduction"
+                        onClick={() => setAutoExcessDeduction((v) => !v)}
+                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer ${
+                          autoExcessDeduction
+                            ? "bg-amber-50 text-amber-800 border-amber-200"
+                            : "bg-slate-100 text-slate-500 border-slate-200"
+                        }`}
+                      >
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            autoExcessDeduction ? "bg-amber-500" : "bg-slate-400"
+                          }`}
+                          aria-hidden="true"
+                        />
+                        Auto Excess Deduction: {autoExcessDeduction ? "ON" : "OFF"}
+                      </button>
+                    </div>
+                    <input
+                      id="settings-break-mins"
+                      type="text"
+                      inputMode="numeric"
+                      value={getNumericInputValue("allowedBreakMinutes", 60)}
+                      onChange={(e) =>
+                        handleNumericChange(
+                          "allowedBreakMinutes",
+                          e.target.value,
+                          0,
+                          240,
+                          "Allowed Break Duration"
+                        )
+                      }
+                      aria-invalid={Boolean(fieldErrors.allowedBreakMinutes)}
+                      className={`w-full bg-slate-50 border ${dirtyBorderClass(
+                        "allowedBreakMinutes"
+                      )} rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-mono font-bold focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary`}
+                    />
+                    {fieldErrors.allowedBreakMinutes && (
+                      <p className="text-[11px] text-red-600 font-medium" role="alert">
+                        {fieldErrors.allowedBreakMinutes}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="settings-grace-mins" className="text-xs font-bold text-slate-700">
+                      Late Check-in Grace Period (Minutes)
+                    </label>
+                    <input
+                      id="settings-grace-mins"
+                      type="text"
+                      inputMode="numeric"
+                      value={getNumericInputValue("gracePeriodMinutes", 20)}
+                      onChange={(e) =>
+                        handleNumericChange(
+                          "gracePeriodMinutes",
+                          e.target.value,
+                          0,
+                          60,
+                          "Grace Period"
+                        )
+                      }
+                      aria-invalid={Boolean(fieldErrors.gracePeriodMinutes)}
+                      className={`w-full bg-slate-50 border ${dirtyBorderClass(
+                        "gracePeriodMinutes"
+                      )} rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-mono font-bold focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary`}
+                    />
+                    {fieldErrors.gracePeriodMinutes && (
+                      <p className="text-[11px] text-red-600 font-medium" role="alert">
+                        {fieldErrors.gracePeriodMinutes}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="settings-qr-rotation" className="text-xs font-bold text-slate-700">
+                      Shop Dynamic QR Rotation (Seconds)
+                    </label>
+                    <input
+                      id="settings-qr-rotation"
+                      type="text"
+                      inputMode="numeric"
+                      value={getNumericInputValue("qrRotationSeconds", 45)}
+                      onChange={(e) =>
+                        handleNumericChange(
+                          "qrRotationSeconds",
+                          e.target.value,
+                          15,
+                          300,
+                          "QR Rotation Seconds"
+                        )
+                      }
+                      aria-invalid={Boolean(fieldErrors.qrRotationSeconds)}
+                      className={`w-full bg-slate-50 border ${dirtyBorderClass(
+                        "qrRotationSeconds"
+                      )} rounded-xl px-3.5 py-2.5 text-sm text-slate-900 font-mono font-bold focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary`}
+                    />
+                    {fieldErrors.qrRotationSeconds && (
+                      <p className="text-[11px] text-red-600 font-medium" role="alert">
+                        {fieldErrors.qrRotationSeconds}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        <div className="flex items-center justify-between pt-2">
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-2">
           <button
             type="button"
-            onClick={async () => {
-              if (confirm("Are you sure you want to reset all CRM test data (tasks, orders, advances, shifts) to clean empty state across cloud and local devices?")) {
-                try {
-                  const res = await fetch("https://new-crm-c339.onrender.com/api/v1/sync/reset", { method: "POST" });
-                  if (res.ok) {
-                    resetCRMStoreToClean();
-                    showToast("✓ Cloud and local database reset to clean state successfully!");
-                    setTimeout(() => window.location.reload(), 800);
-                  }
-                } catch {
-                  resetCRMStoreToClean();
-                  showToast("✓ Local database reset to clean state!");
-                }
-              }
-            }}
-            className="px-4 py-2.5 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-2xl text-xs font-bold transition-colors cursor-pointer"
+            onClick={() => setConfirmModal("RESET_CLOUD")}
+            className="px-4 py-2.5 bg-danger-bg hover:bg-red-100 text-danger border border-red-200 rounded-2xl text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 cursor-pointer"
           >
             🗑️ Reset All Data to Clean Blank State
           </button>
 
           <button
             type="submit"
-            className="flex items-center gap-2 px-6 py-3 bg-[#1a73e8] hover:bg-blue-700 text-white rounded-2xl text-xs font-bold shadow-xs transition-colors cursor-pointer"
+            className="flex items-center justify-center gap-2 px-6 py-3 bg-primary hover:bg-primary/90 text-primary-foreground rounded-2xl text-xs font-bold shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
           >
-            <Save size={16} /> Save All Business Settings
+            <Save size={16} aria-hidden="true" /> Save All Business Settings
           </button>
         </div>
       </form>

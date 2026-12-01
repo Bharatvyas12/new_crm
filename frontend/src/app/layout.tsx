@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { QueryProvider } from "@/lib/providers/query-provider";
 import { AuthProvider } from "@/lib/providers/auth-provider";
+import { ToastProvider } from "@/lib/providers/toast-provider";
 import { LanguageProvider } from "@/lib/i18n";
 import { CloudSyncInitializer } from "@/components/CloudSyncInitializer";
 import { PWAInstallPrompt } from "@/components/PWAInstallPrompt";
@@ -40,9 +41,11 @@ export default function RootLayout({
         <QueryProvider>
           <AuthProvider>
             <LanguageProvider>
-              <CloudSyncInitializer />
-              <PWAInstallPrompt />
-              {children}
+              <ToastProvider>
+                <CloudSyncInitializer />
+                <PWAInstallPrompt />
+                {children}
+              </ToastProvider>
             </LanguageProvider>
           </AuthProvider>
         </QueryProvider>

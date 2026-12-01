@@ -1,0 +1,225 @@
+import React from "react";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { isShiftForToday, ComplaintItem } from "@/lib/store";
+import {
+  parseCRMDate,
+  formatLeavePeriod,
+  validateSettingsNumber,
+  filterComplaintsList,
+} from "@/lib/ui-utils";
+import { ToastProvider, useToast } from "@/lib/providers/toast-provider";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { ComplaintStatusBadge } from "@/components/ui/complaint-status-badge";
+import LeavesPage from "@/app/admin/leaves/page";
+import SettingsPage from "@/app/admin/settings/page";
+import AdminAttendanceRegisterPage from "@/app/admin/attendance/page";
+
+vi.mock("@/lib/syncEngine", () => ({
+  pullStoreFromCloud: vi.fn(async () => null),
+  pushStoreToCloud: vi.fn(async () => true),
+  initCloudSync: vi.fn(),
+  resetAndResyncFromCloud: vi.fn(async () => true),
+}));
+
+vi.mock("next/link", () => ({
+  default: ({
+    children,
+    href,
+    ...props
+  }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }) => (
+    <a href={href} {...props}>
+      {children}
+    </a>
+  ),
+}));
+
+describe("Frontend QA & UX Suite", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    vi.clearAllMocks();
+  });
+
+  it("Attendance: live shift guard rejects stale previous-day shifts and shows Absent on Yesterday view", async () => {
+    const twoDaysAgoMs = Date.now() - 48 * 3600 * 1000;
+    const staleShift = {
+      employeeCode: "E001",
+      employeeName: "Bharat vyas",
+      date: "Oct 10, 2024",
+      checkInTime: "09:00 AM",
+      checkInTimestamp: twoDaysAgoMs,
+      shiftState: "ACTIVE",
+    };
+    expect(isShiftForToday(staleShift)).toBe(false);
+
+    const todayShift = {
+      employeeCode: "E001",
+      employeeName: "Bharat vyas",
+      date: new Date().toISOString().split("T")[0],
+      checkInTime: "09:05 AM",
+      checkInTimestamp: Date.now(),
+      shiftState: "ACTIVE",
+    };
+    expect(isShiftForToday(todayShift)).toBe(true);
+
+    render(
+      <ToastProvider>
+        <AdminAttendanceRegisterPage />
+      </ToastProvider>
+    );
+
+    const yesterdayBtn = screen.getByRole("button", { name: /yesterday/i });
+    fireEvent.click(yesterdayBtn);
+
+    await waitFor(() => {
+      const absentBadges = screen.queryAllByRole("status", {
+        name: /not checked in or absent/i,
+      });
+      expect(absentBadges.length).toBeGreaterThan(0);
+    });
+  });
+
+  it("Complaints: renders accessible status badges with ARIA and trims search queries", () => {
+    render(<ComplaintStatusBadge status="RESOLVED" />);
+    const badge = screen.getByRole("status", { name: "Resolved complaint" });
+    expect(badge).toHaveTextContent("Resolved");
+
+    const sampleComplaints: ComplaintItem[] = [
+      {
+        id: "c1",
+        category: "Equipment & Tools",
+        subject: "Broken Ladder",
+        description: "Warehouse ladder loose",
+        raisedBy: "John Doe",
+        employeeCode: "E009",
+        department: "Warehouse",
+        visibility: "PUBLIC",
+        status: "OPEN",
+        priority: "HIGH",
+        createdAt: "Nov 25, 2026",
+        comments: [],
+      },
+    ];
+
+    const results = filterComplaintsList(sampleComplaints, "ALL", "   john   ");
+    expect(results).toHaveLength(1);
+    expect(results[0].id).toBe("c1");
+  });
+
+  it("Leaves: deterministic date parsing, period formatting, and approval flow with confirmation + toast", async () => {
+    const parsed = parseCRMDate("Nov 27, 2026 at 10:51 AM");
+    expect(parsed).not.toBeNull();
+    expect(parsed?.getFullYear()).toBe(2026);
+    expect(parsed?.getMonth()).toBe(10);
+
+    expect(formatLeavePeriod("FULL_DAY")).toBe("Full Day");
+    expect(formatLeavePeriod("FIRST_HALF")).toBe("First Half");
+
+    const seedStore = {
+      employees: [
+        {
+          id: "2",
+          code: "E001",
+          name: "Bharat vyas",
+          department: "Operations",
+          designation: "Manager",
+          casualLeaves: 6,
+          sickLeaves: 6,
+        },
+      ],
+      leaves: [
+        {
+          id: "lv-1795772340000",
+          employeeName: "Bharat vyas",
+          employeeCode: "E001",
+          department: "Operations",
+          leaveType: "Casual Leave",
+          startDate: "2026-12-05",
+          endDate: "2026-12-05",
+          period: "FIRST_HALF",
+          days: 0.5,
+          reason: "Personal work",
+          status: "PENDING",
+          appliedAt: "Just now",
+          balanceRemaining: 10,
+          totalEntitlement: 12,
+        },
+      ],
+    };
+    localStorage.setItem("wcrm_unified_store_v5", JSON.stringify(seedStore));
+
+    render(
+      <ToastProvider>
+        <LeavesPage />
+      </ToastProvider>
+    );
+
+    const approveBtn = await screen.findByRole("button", {
+      name: /approve leave for bharat vyas/i,
+    });
+    fireEvent.click(approveBtn);
+
+    const confirmBtn = await screen.findByRole("button", { name: /^approve leave$/i });
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText(/APPROVED!/i)).toBeInTheDocument();
+    });
+  });
+
+  it("Settings: numeric validation blocks non-numeric input like '10h' and shows inline alert", async () => {
+    const res = validateSettingsNumber("10h", 1, 16, "Daily Required Work Hours");
+    expect(res.valid).toBe(false);
+    expect(res.error).toMatch(/valid number/i);
+
+    render(
+      <ToastProvider>
+        <SettingsPage />
+      </ToastProvider>
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: /shift timings & policies/i }));
+    const dailyInput = await screen.findByLabelText(/daily required work hours/i);
+    fireEvent.change(dailyInput, { target: { value: "10h" } });
+
+    const alertMsg = await screen.findByRole("alert");
+    expect(alertMsg).toHaveTextContent(/valid number/i);
+  });
+
+  it("ToastProvider & ConfirmDialog: keyboard Escape closes dialog and dismiss button removes toast", async () => {
+    const onCancel = vi.fn();
+
+    function DemoToastTrigger() {
+      const { showToast } = useToast();
+      return (
+        <button type="button" onClick={() => showToast("Action saved cleanly")}>
+          Trigger Toast
+        </button>
+      );
+    }
+
+    render(
+      <ToastProvider>
+        <DemoToastTrigger />
+        <ConfirmDialog
+          open={true}
+          title="Confirm Action"
+          description="Proceed with test?"
+          onConfirm={vi.fn()}
+          onCancel={onCancel}
+        />
+      </ToastProvider>
+    );
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Trigger Toast" }));
+    expect(screen.getByText("Action saved cleanly")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss notification" }));
+    await waitFor(() => {
+      expect(screen.queryByText("Action saved cleanly")).not.toBeInTheDocument();
+    });
+  });
+});
