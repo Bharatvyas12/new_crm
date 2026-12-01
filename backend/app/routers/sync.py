@@ -3,8 +3,11 @@ import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
-from fastapi import APIRouter, Body, HTTPException, Request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from fastapi import APIRouter, BackgroundTasks, Body, HTTPException, Request
 from pydantic import BaseModel
+
+_push_executor = ThreadPoolExecutor(max_workers=10)
 
 router = APIRouter(prefix="/sync", tags=["sync"])
 
@@ -539,7 +542,10 @@ async def load_store_from_postgres() -> bool:
 
                 subs = pg_data.get("_push_subscriptions")
                 if isinstance(subs, dict):
-                    _push_subscriptions.update(subs)
+                    merged_subs = {**subs, **_push_subscriptions}
+                    _push_subscriptions.clear()
+                    _push_subscriptions.update(merged_subs)
+                    _store_cache["_push_subscriptions"] = _push_subscriptions
                 _save_store_to_disk()
                 print(f"[Sync-Postgres] Successfully loaded and merged store v{_store_version} from database.")
                 return True
@@ -619,6 +625,11 @@ async def save_store_to_postgres() -> bool:
                     existing_data.get("activeShifts", {}),
                     _store_cache.get("activeShifts", {})
                 )
+                merged_subs = {
+                    **(existing_data.get("_push_subscriptions") or {}),
+                    **(_store_cache.get("_push_subscriptions") or {}),
+                    **_push_subscriptions,
+                }
                 merged_payload = {
                     **existing_data,
                     **_store_cache,
@@ -632,6 +643,7 @@ async def save_store_to_postgres() -> bool:
                     "corrections": merged_corrections,
                     "advances": merged_advances,
                     "ledger": merged_ledger,
+                    "_push_subscriptions": merged_subs,
                 }
                 record.version = max(record.version or 1, _store_version)
                 record.updated_at = _store_updated_at
@@ -795,8 +807,6 @@ VAPID_PRIVATE_KEY = os.environ.get(
 )
 VAPID_CLAIMS = {"sub": "mailto:bharatvyas@crm.com"}
 
-_push_subscriptions: Dict[str, Dict[str, Any]] = {}
-
 
 class PushSubscriptionPayload(BaseModel):
     subscription: Dict[str, Any]
@@ -812,10 +822,11 @@ async def get_vapid_public_key():
 @router.post("/push-subscribe")
 async def subscribe_to_push(payload: PushSubscriptionPayload):
     endpoint = payload.subscription.get("endpoint")
+    norm_code = str(payload.employeeCode or "ALL").strip().upper() or "ALL"
     if endpoint:
         _push_subscriptions[endpoint] = {
             "subscription": payload.subscription,
-            "employeeCode": payload.employeeCode,
+            "employeeCode": norm_code,
             "userAgent": payload.userAgent,
             "subscribed_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -832,11 +843,16 @@ async def subscribe_to_push(payload: PushSubscriptionPayload):
 
 @router.post("/test-push")
 async def trigger_test_push():
-    """Manually test web push to all subscribed phones with vibration & sound."""
-    sent = broadcast_web_push(
+    """Manually test web push to all subscribed phones with high urgency & sound."""
+    import asyncio
+    loop = asyncio.get_running_loop()
+    sent = await loop.run_in_executor(
+        None,
+        broadcast_web_push,
         "🔔 Workforce CRM Alert!",
         "Live test alert! Push notification & sound are fully active on this device.",
-        "/app"
+        "/app",
+        None,
     )
     return {
         "status": "dispatched",
@@ -853,23 +869,37 @@ class TaskReminderPayload(BaseModel):
 
 
 @router.post("/remind-task")
-async def remind_task_endpoint(payload: TaskReminderPayload):
+async def remind_task_endpoint(payload: TaskReminderPayload, background_tasks: BackgroundTasks):
     """Sends background Web Push reminder to employee whose task is pending/untouched."""
-    sent = broadcast_web_push(
+    background_tasks.add_task(
+        broadcast_web_push,
         f"⏰ Task Reminder: {payload.title}",
         f"Assigned to {payload.assignee}. This task is pending your review. Tap to view.",
         "/app/tasks",
-        target_code=payload.assignee_code
+        payload.assignee_code,
     )
-    return {"status": "dispatched", "sent_count": sent}
+    return {"status": "dispatched", "queued": True}
 
+
+def _target_matches_subscriber(sub_code: Optional[str], target_code: Optional[str]) -> bool:
+    if not target_code or str(target_code).strip().upper() == "ALL":
+        return True
+    norm_target = str(target_code).strip().upper()
+    norm_sub = str(sub_code or "ALL").strip().upper()
+    if norm_sub == "ALL":
+        return True
+    if norm_target == "ADMIN":
+        return norm_sub in ("ADMIN", "ADMIN001") or norm_sub.startswith("ADMIN")
+    return norm_sub == norm_target
 
 
 def broadcast_web_push(title: str, body: str, url: str = "/app", target_code: Optional[str] = None) -> int:
-    """Sends background Web Push to devices even when the app is completely closed."""
+    """Sends high-urgency background Web Push in parallel across devices even when app is closed/idle."""
     global _push_subscriptions
-    if not _push_subscriptions and isinstance(_store_cache.get("_push_subscriptions"), dict):
-        _push_subscriptions.update(_store_cache["_push_subscriptions"])
+    if isinstance(_store_cache.get("_push_subscriptions"), dict) and _store_cache["_push_subscriptions"]:
+        for ep, sub_item in _store_cache["_push_subscriptions"].items():
+            if ep not in _push_subscriptions:
+                _push_subscriptions[ep] = sub_item
 
     if not _push_subscriptions:
         print("[WebPush] No registered push subscriptions to send to.")
@@ -885,30 +915,52 @@ def broadcast_web_push(title: str, body: str, url: str = "/app", target_code: Op
         "title": title,
         "body": body,
         "url": url,
-        "tag": f"wcrm-{int(time.time())}",
+        "tag": f"wcrm-{int(time.time() * 1000)}",
     })
 
-    sent_count = 0
-    expired_endpoints = []
-    for endpoint, item in list(_push_subscriptions.items()):
-        if target_code and item.get("employeeCode") not in (target_code, "ALL"):
-            continue
+    targets = [
+        (endpoint, item)
+        for endpoint, item in list(_push_subscriptions.items())
+        if isinstance(item, dict)
+        and isinstance(item.get("subscription"), dict)
+        and _target_matches_subscriber(item.get("employeeCode"), target_code)
+    ]
+
+    if not targets:
+        return 0
+
+    def _send_single(endpoint: str, item: Dict[str, Any]):
         try:
+            # Always pass a fresh dict(VAPID_CLAIMS) copy so pywebpush mutating aud/exp never corrupts subsequent calls
             webpush(
                 subscription_info=item["subscription"],
                 data=payload_data,
                 vapid_private_key=VAPID_PRIVATE_KEY,
-                vapid_claims=VAPID_CLAIMS,
+                vapid_claims=dict(VAPID_CLAIMS),
+                ttl=86400,
+                headers={"Urgency": "high"},
                 timeout=5,
             )
-            sent_count += 1
+            return True, None
         except WebPushException as ex:
-            if hasattr(ex, "response") and ex.response and ex.response.status_code in (404, 410):
-                expired_endpoints.append(endpoint)
-            else:
-                print(f"[WebPush] Failed for endpoint: {ex}")
+            status = getattr(getattr(ex, "response", None), "status_code", None)
+            if status in (404, 410):
+                return False, endpoint
+            print(f"[WebPush] Failed for endpoint ({status}): {ex}")
+            return False, None
         except Exception as e:
             print(f"[WebPush] Error dispatching push: {e}")
+            return False, None
+
+    sent_count = 0
+    expired_endpoints = []
+    futures = [_push_executor.submit(_send_single, ep, item) for ep, item in targets]
+    for fut in as_completed(futures):
+        ok, expired_ep = fut.result()
+        if ok:
+            sent_count += 1
+        elif expired_ep:
+            expired_endpoints.append(expired_ep)
 
     for ep in expired_endpoints:
         _push_subscriptions.pop(ep, None)
@@ -917,7 +969,7 @@ def broadcast_web_push(title: str, body: str, url: str = "/app", target_code: Op
         _store_cache["_push_subscriptions"] = _push_subscriptions
         _save_store_to_disk()
 
-    print(f"[WebPush] Dispatched push to {sent_count} device(s) successfully.")
+    print(f"[WebPush] Dispatched push to {sent_count}/{len(targets)} device(s) (cleaned {len(expired_endpoints)} stale).")
     return sent_count
 
 
@@ -978,8 +1030,8 @@ async def get_cloud_store_version():
 
 
 @router.post("/store")
-async def update_cloud_store(payload: SyncPushPayload):
-    """Atomically updates the cloud store and broadcasts new version with multi-device union merge."""
+async def update_cloud_store(payload: SyncPushPayload, background_tasks: BackgroundTasks):
+    """Atomically updates the cloud store and dispatches non-blocking background Web Push notifications."""
     global _store_cache, _store_version, _store_updated_at
     
     incoming = payload.data
@@ -993,7 +1045,16 @@ async def update_cloud_store(payload: SyncPushPayload):
 
     prev_orders = list(_store_cache.get("orders", []))
     prev_tasks = list(_store_cache.get("tasks", []))
+    prev_leaves = list(_store_cache.get("leaves", []))
+    prev_advances = list(_store_cache.get("advances", []))
+    prev_corrections = list(_store_cache.get("corrections", []))
+    prev_complaints = list(_store_cache.get("complaints", []))
     prev_order_map = {str(o.get("id")): o for o in prev_orders if isinstance(o, dict) and o.get("id")}
+    prev_task_ids = {str(t.get("id")) for t in prev_tasks if isinstance(t, dict) and t.get("id")}
+    prev_leave_map = {str(l.get("id")): l for l in prev_leaves if isinstance(l, dict) and l.get("id")}
+    prev_adv_map = {str(a.get("id")): a for a in prev_advances if isinstance(a, dict) and a.get("id")}
+    prev_corr_map = {str(c.get("id")): c for c in prev_corrections if isinstance(c, dict) and c.get("id")}
+    prev_comp_map = {str(cp.get("id")): cp for cp in prev_complaints if isinstance(cp, dict) and cp.get("id")}
     
     # Merge active shifts
     merged_shifts = _merge_active_shifts(
@@ -1099,43 +1160,147 @@ async def update_cloud_store(payload: SyncPushPayload):
                 if not prev_ord:
                     direct_assigned_orders.append(ord_item)
 
-    # Trigger background Web Push for new broadcasted orders to ALL employees
+    # Trigger non-blocking BackgroundTasks Web Push for new broadcasted orders to ALL employees
     for n_ord in new_broadcasted_orders:
         code = n_ord.get("orderCode") or "New Order"
         cust = n_ord.get("customerName") or "Customer"
         cnt = n_ord.get("itemsCount") or 1
-        broadcast_web_push(
+        background_tasks.add_task(
+            broadcast_web_push,
             f"📦 New Order in Pool: {code}",
             f"{cust} • {cnt} item(s) available in shop pool. Tap to claim!",
-            "/app/orders"
+            "/app/orders",
         )
-    
+
     # Trigger direct push if assigned to specific employee
     for d_ord in direct_assigned_orders:
         code = d_ord.get("orderCode") or "New Order"
         cust = d_ord.get("customerName") or "Customer"
         target_code = d_ord.get("assignedToCode")
-        broadcast_web_push(
+        background_tasks.add_task(
+            broadcast_web_push,
             f"📦 New Order Assigned: {code}",
             f"{cust} • Assigned directly to you. Tap to view & dispatch.",
             "/app/orders",
-            target_code=target_code
+            target_code,
         )
 
     # Fallback push if order count increased but not caught above
     if len(merged_orders) > len(prev_orders) and not new_broadcasted_orders and not direct_assigned_orders:
-        broadcast_web_push(
+        background_tasks.add_task(
+            broadcast_web_push,
             "📦 New Order in Pool!",
             "A new wholesale order is available in the pool. Tap to view.",
-            "/app/orders"
+            "/app/orders",
         )
 
-    if len(merged_tasks) > len(prev_tasks):
-        broadcast_web_push(
-            "📋 New Work Task Assigned!",
-            "Admin assigned or updated tasks. Tap to open tasks.",
-            "/app/tasks"
-        )
+    # Tasks: detect newly created tasks and target assigned employee directly
+    for tsk in merged_tasks:
+        if isinstance(tsk, dict) and tsk.get("id") and str(tsk.get("id")) not in prev_task_ids:
+            t_title = tsk.get("title") or "New Work Task"
+            t_code = tsk.get("assigneeCode")
+            background_tasks.add_task(
+                broadcast_web_push,
+                f"📋 New Task Assigned: {t_title}",
+                f"Priority: {tsk.get('priority', 'Normal')} • Tap to open your tasks.",
+                "/app/tasks",
+                t_code,
+            )
+
+    # Leaves: notify Admin on new PENDING request, or Employee on APPROVED/REJECTED
+    for lv in merged_leaves:
+        if not isinstance(lv, dict) or not lv.get("id"):
+            continue
+        lid = str(lv["id"])
+        prev_lv = prev_leave_map.get(lid)
+        if not prev_lv and lv.get("status") == "PENDING":
+            background_tasks.add_task(
+                broadcast_web_push,
+                f"🗓️ Leave Application: {lv.get('employeeName', 'Staff')}",
+                f"{lv.get('leaveType', 'Leave')} ({lv.get('days', 1)} day) requested. Tap to review.",
+                "/admin/leaves",
+                "ADMIN",
+            )
+        elif prev_lv and prev_lv.get("status") == "PENDING" and lv.get("status") in ("APPROVED", "REJECTED"):
+            background_tasks.add_task(
+                broadcast_web_push,
+                f"🗓️ Leave {lv.get('status')}: {lv.get('leaveType', 'Leave')}",
+                f"Your {lv.get('days', 1)}-day leave request has been {lv.get('status').lower()}.",
+                "/app/leaves",
+                lv.get("employeeCode"),
+            )
+
+    # Advances: notify Admin on new request, or Employee on Disbursed/Rejected
+    for adv in merged_advances:
+        if not isinstance(adv, dict) or not adv.get("id"):
+            continue
+        aid = str(adv["id"])
+        prev_adv = prev_adv_map.get(aid)
+        if not prev_adv and adv.get("status") == "Pending Approval":
+            background_tasks.add_task(
+                broadcast_web_push,
+                f"💰 Advance Request: {adv.get('employee', 'Staff')}",
+                f"Requested ₹{adv.get('amount', 0)} advance. Tap to review.",
+                "/admin/ledger/advances",
+                "ADMIN",
+            )
+        elif prev_adv and prev_adv.get("status") != adv.get("status") and adv.get("status") in ("Disbursed", "Rejected"):
+            background_tasks.add_task(
+                broadcast_web_push,
+                f"💰 Advance Request {adv.get('status')}",
+                f"Your ₹{adv.get('amount', 0)} advance request is {adv.get('status')}.",
+                "/app",
+                adv.get("code"),
+            )
+
+    # Attendance Corrections: notify Admin on new request, or Employee on Approved/Rejected
+    for corr in merged_corrections:
+        if not isinstance(corr, dict) or not corr.get("id"):
+            continue
+        cid = str(corr["id"])
+        prev_corr = prev_corr_map.get(cid)
+        if not prev_corr and corr.get("status") == "Pending":
+            background_tasks.add_task(
+                broadcast_web_push,
+                f"🕒 Attendance Correction: {corr.get('employee', 'Staff')}",
+                f"Requested correction for {corr.get('date', 'shift')}. Tap to review.",
+                "/admin/attendance/corrections",
+                "ADMIN",
+            )
+        elif prev_corr and prev_corr.get("status") == "Pending" and corr.get("status") in ("Approved", "Rejected"):
+            background_tasks.add_task(
+                broadcast_web_push,
+                f"🕒 Attendance Correction {corr.get('status')}",
+                f"Your correction for {corr.get('date', 'shift')} has been {corr.get('status').lower()}.",
+                "/app/attendance",
+                corr.get("code"),
+            )
+
+    # Complaints / Grievances: notify Admin on new ticket, or Employee on Admin response
+    for cp in merged_complaints:
+        if not isinstance(cp, dict) or not cp.get("id"):
+            continue
+        cp_id = str(cp["id"])
+        prev_cp = prev_comp_map.get(cp_id)
+        if not prev_cp and cp.get("status") == "OPEN":
+            background_tasks.add_task(
+                broadcast_web_push,
+                f"⚠️ New Grievance: {cp.get('subject', 'Workplace Issue')}",
+                f"Raised by {cp.get('raisedBy', 'Staff')}. Tap to inspect.",
+                "/admin/complaints",
+                "ADMIN",
+            )
+        elif prev_cp and (
+            prev_cp.get("status") != cp.get("status")
+            or len(cp.get("comments") or []) > len(prev_cp.get("comments") or [])
+        ):
+            background_tasks.add_task(
+                broadcast_web_push,
+                f"💬 Grievance Update: {cp.get('subject', 'Ticket')}",
+                f"Management updated status to {cp.get('status', 'Updated')}. Tap to view.",
+                "/app/complaints",
+                cp.get("employeeCode"),
+            )
     
     return {
         "status": "ok",

@@ -137,7 +137,20 @@ export const subscribeToWebPush = async (userCode?: string): Promise<boolean> =>
 
     if (subscription) {
       const subJSON = subscription.toJSON();
-      const code = userCode || localStorage.getItem("wcrm_last_user") || "ALL";
+      let resolvedCode = (userCode || "").trim();
+      if (!resolvedCode) {
+        try {
+          const rawUser = localStorage.getItem("wcrm_user") || localStorage.getItem("wcrm_last_user");
+          if (rawUser) {
+            const parsed = JSON.parse(rawUser);
+            resolvedCode =
+              parsed?.employee_id ||
+              (parsed?.role === "ADMIN" ? "ADMIN" : parsed?.id) ||
+              "";
+          }
+        } catch {}
+      }
+      const code = (resolvedCode || "ALL").trim().toUpperCase();
 
       // 3. Send subscription to backend
       const { API_BASE_URL } = await import("@/lib/api");

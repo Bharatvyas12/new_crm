@@ -84,6 +84,7 @@ self.addEventListener("push", (event) => {
     vibrate: [300, 150, 300, 150, 400],
     tag: data.tag || "wcrm-" + Date.now(),
     renotify: true,
+    requireInteraction: true,
     data: {
       url: data.url || "/app",
       timestamp: Date.now(),
@@ -91,9 +92,18 @@ self.addEventListener("push", (event) => {
   };
 
   event.waitUntil(
-    self.registration.showNotification(data.title || "Workforce CRM Alert", options).catch((err) => {
-      console.warn("[SW] showNotification fallback error:", err);
-    })
+    Promise.all([
+      self.registration.showNotification(data.title || "Workforce CRM Alert", options).catch((err) => {
+        console.warn("[SW] showNotification fallback error:", err);
+      }),
+      clients.matchAll({ type: "window", includeUncontrolled: true }).then((windowClients) => {
+        for (const client of windowClients) {
+          try {
+            client.postMessage({ type: "PUSH_SYNC_NOW", payload: data });
+          } catch {}
+        }
+      }).catch(() => {}),
+    ])
   );
 });
 

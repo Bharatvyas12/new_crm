@@ -501,7 +501,7 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
           } else {
             // Strictly notify ONLY if newly arrived task is assigned to this device's logged-in employee
             try {
-              const rawAuth = localStorage.getItem("wcrm_auth_user");
+              const rawAuth = localStorage.getItem("wcrm_user") || localStorage.getItem("wcrm_auth_user");
               if (rawAuth) {
                 const userObj = JSON.parse(rawAuth);
                 const myCode = (userObj?.employee_id || userObj?.id || "").trim().toUpperCase();
@@ -590,6 +590,14 @@ export const initCloudSync = () => {
   window.addEventListener("focus", handleVisibilityOrFocus);
   document.addEventListener("visibilitychange", handleVisibilityOrFocus);
   window.addEventListener("online", () => pullStoreFromCloud(true));
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.addEventListener("message", (event) => {
+      if (event.data?.type === "PUSH_SYNC_NOW") {
+        pullStoreFromCloud(true);
+      }
+    });
+  }
 
   // Expose helper on window for debugging/testing
   (window as any).wcrm_sync_now = () => forceSyncNow();
