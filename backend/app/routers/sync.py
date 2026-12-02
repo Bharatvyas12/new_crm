@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import time
 from datetime import datetime, timezone
@@ -42,6 +43,9 @@ def _get_initial_clean_store() -> Dict[str, Any]:
             "lastUpdated": today_str,
         },
         "activeShifts": {},
+        "activeSessions": {},
+        "locationRequests": {},
+        "locationResponses": {},
         "employees": [
             {
                         "id": "1",
@@ -719,6 +723,9 @@ async def load_store_from_postgres() -> bool:
                     "employees": merged_employees if merged_employees else _store_cache.get("employees", []),
                     "attendance": merged_attendance,
                     "activeShifts": merged_shifts,
+                    "activeSessions": _store_cache.get("activeSessions") or pg_data.get("activeSessions") or {},
+                    "locationRequests": _store_cache.get("locationRequests") or pg_data.get("locationRequests") or {},
+                    "locationResponses": _store_cache.get("locationResponses") or pg_data.get("locationResponses") or {},
                     "leaves": merged_leaves,
                     "tasks": merged_tasks,
                     "complaints": merged_complaints,
@@ -832,6 +839,9 @@ async def save_store_to_postgres() -> bool:
                     "employees": merged_employees,
                     "attendance": merged_attendance,
                     "activeShifts": merged_shifts,
+                    "activeSessions": dict(_store_cache.get("activeSessions") or {}),
+                    "locationRequests": dict(_store_cache.get("locationRequests") or {}),
+                    "locationResponses": dict(_store_cache.get("locationResponses") or {}),
                     "leaves": merged_leaves,
                     "tasks": merged_tasks,
                     "complaints": merged_complaints,
@@ -1330,6 +1340,9 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
         "settings": incoming.get("settings", _store_cache.get("settings", baseline["settings"])),
         "employees": merged_employees if merged_employees else baseline["employees"],
         "activeShifts": merged_shifts,
+        "activeSessions": dict(_store_cache.get("activeSessions") or {}),
+        "locationRequests": dict(_store_cache.get("locationRequests") or {}),
+        "locationResponses": dict(_store_cache.get("locationResponses") or {}),
         "orders": merged_orders,
         "tasks": merged_tasks,
         "attendance": merged_attendance,
@@ -1543,4 +1556,351 @@ async def reset_cloud_store():
         "version": _store_version,
         "updated_at": _store_updated_at,
         "data": _store_cache,
+    }
+
+
+async def _ensure_store_loaded():
+    if not _store_cache or not _store_cache.get("employees"):
+        _load_store_from_disk()
+        await load_store_from_postgres()
+
+
+def _find_case_insensitive_dict_item(mapping: Dict[str, Any], emp_code: str):
+    if not isinstance(mapping, dict):
+        return None, None
+    norm = emp_code.strip().upper()
+    if norm in mapping:
+        return norm, mapping[norm]
+    for k, v in mapping.items():
+        if str(k).strip().upper() == norm:
+            return k, v
+    return None, None
+
+
+def _haversine_distance_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    earth_r = 6371000.0
+    p1 = math.radians(lat1)
+    p2 = math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return earth_r * 2 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+class SessionClaimPayload(BaseModel):
+    employeeCode: str
+    sessionId: str
+    employeeName: Optional[str] = None
+    deviceName: Optional[str] = "Mobile Phone"
+    role: Optional[str] = "EMPLOYEE"
+
+
+class SessionReleasePayload(BaseModel):
+    employeeCode: str
+    sessionId: Optional[str] = None
+    force: bool = False
+
+
+class LocationRequestPayload(BaseModel):
+    employeeCode: str
+    requestedBy: Optional[str] = "Admin"
+
+
+class LocationRespondPayload(BaseModel):
+    employeeCode: str
+    requestId: Optional[str] = None
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    accuracy: Optional[float] = None
+    capturedAt: Optional[str] = None
+    error: Optional[str] = None
+
+
+@router.post("/session/claim")
+async def claim_device_session(payload: SessionClaimPayload):
+    """Enforces strict single-device login lock for Employees; Admins remain unrestricted."""
+    global _store_version, _store_updated_at
+    emp_code = (payload.employeeCode or "").strip().upper()
+    if not emp_code or not (payload.sessionId or "").strip():
+        raise HTTPException(status_code=400, detail="employeeCode and sessionId are required")
+
+    role_upper = (payload.role or "EMPLOYEE").strip().upper()
+    if role_upper == "ADMIN" or emp_code == "ADMIN" or emp_code.startswith("ADMIN"):
+        return {"status": "ok", "locked": False, "exempt": True, "session": None}
+
+    await _ensure_store_loaded()
+    active_sessions = _store_cache.setdefault("activeSessions", {})
+    _, existing = _find_case_insensitive_dict_item(active_sessions, emp_code)
+
+    if isinstance(existing, dict) and existing.get("sessionId") and existing.get("sessionId") != payload.sessionId:
+        device_label = existing.get("deviceName") or "another device"
+        logged_at = existing.get("loggedInAt") or ""
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "DEVICE_LOCKED",
+                "message": f"Account {emp_code} is already logged in on {device_label}. Logout from Device 1 first or ask Admin to unlock.",
+                "deviceName": device_label,
+                "loggedInAt": logged_at,
+                "employeeCode": emp_code,
+            },
+        )
+
+    now_ms = int(time.time() * 1000)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    # Clean any differently-cased key for canonical storage
+    for key in [k for k in list(active_sessions.keys()) if str(k).strip().upper() == emp_code and k != emp_code]:
+        active_sessions.pop(key, None)
+
+    session_obj = {
+        "sessionId": payload.sessionId.strip(),
+        "employeeCode": emp_code,
+        "employeeName": (payload.employeeName or emp_code).strip(),
+        "deviceName": (payload.deviceName or "Mobile Phone").strip(),
+        "loginTimestamp": existing.get("loginTimestamp", now_ms) if isinstance(existing, dict) else now_ms,
+        "lastPingTimestamp": now_ms,
+        "loggedInAt": existing.get("loggedInAt", now_iso) if isinstance(existing, dict) else now_iso,
+        "lastSeenAt": now_iso,
+    }
+    active_sessions[emp_code] = session_obj
+    _store_version += 1
+    _store_updated_at = now_iso
+    _save_store_to_disk()
+    await save_store_to_postgres()
+    return {"status": "ok", "locked": True, "exempt": False, "session": session_obj}
+
+
+@router.post("/session/release")
+async def release_device_session(payload: SessionReleasePayload):
+    """Releases an employee's device lock on Sign Out or Admin Force Unlock."""
+    global _store_version, _store_updated_at
+    emp_code = (payload.employeeCode or "").strip().upper()
+    if not emp_code:
+        raise HTTPException(status_code=400, detail="employeeCode is required")
+
+    await _ensure_store_loaded()
+    active_sessions = _store_cache.setdefault("activeSessions", {})
+    matched_keys = [k for k in list(active_sessions.keys()) if str(k).strip().upper() == emp_code]
+
+    if matched_keys and not payload.force and payload.sessionId:
+        first_sess = active_sessions.get(matched_keys[0])
+        if isinstance(first_sess, dict) and first_sess.get("sessionId") != payload.sessionId:
+            raise HTTPException(status_code=403, detail="Session ID mismatch; force=true required for admin unlock")
+
+    removed_info = None
+    for k in matched_keys:
+        val = active_sessions.pop(k, None)
+        if val and not removed_info:
+            removed_info = val
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if payload.force and removed_info:
+        audit_logs = _store_cache.setdefault("auditLogs", [])
+        audit_logs.insert(0, {
+            "id": f"aud-unlock-{int(time.time() * 1000)}",
+            "actor": "Admin",
+            "category": "SECURITY",
+            "action": "FORCE_LOGOUT",
+            "entity": emp_code,
+            "entityType": "ActiveSession",
+            "entityId": emp_code,
+            "before": {"deviceName": removed_info.get("deviceName"), "sessionId": removed_info.get("sessionId")},
+            "after": None,
+            "ip": "server",
+            "details": f"Admin force-unlocked device session for {emp_code} ({removed_info.get('deviceName', 'Device')}).",
+            "timestamp": datetime.now().strftime("%b %d, %Y %I:%M %p"),
+            "createdAt": now_iso,
+        })
+
+    _store_version += 1
+    _store_updated_at = now_iso
+    _save_store_to_disk()
+    await save_store_to_postgres()
+    return {"status": "ok", "released": bool(removed_info), "employeeCode": emp_code}
+
+
+@router.post("/location/request")
+async def request_on_demand_location(payload: LocationRequestPayload, background_tasks: BackgroundTasks):
+    """Creates an on-demand location ping request for an employee and dispatches Web Push wake-up."""
+    global _store_version, _store_updated_at
+    emp_code = (payload.employeeCode or "").strip().upper()
+    if not emp_code:
+        raise HTTPException(status_code=400, detail="employeeCode is required")
+
+    await _ensure_store_loaded()
+    now_ms = int(time.time() * 1000)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    request_id = f"locreq_{now_ms}_{emp_code}"
+
+    req_obj = {
+        "requestId": request_id,
+        "employeeCode": emp_code,
+        "requestedBy": payload.requestedBy or "Admin",
+        "requestedAt": now_iso,
+        "requestedTimestamp": now_ms,
+        "status": "PENDING",
+    }
+    _store_cache.setdefault("locationRequests", {})[emp_code] = req_obj
+    _store_version += 1
+    _store_updated_at = now_iso
+    _save_store_to_disk()
+    await save_store_to_postgres()
+
+    # Count targeted push subscriptions for this employee
+    subs = _store_cache.get("_push_subscriptions") or _push_subscriptions
+    push_targets = sum(
+        1
+        for item in subs.values()
+        if isinstance(item, dict)
+        and isinstance(item.get("subscription"), dict)
+        and str(item.get("employeeCode") or "").strip().upper() == emp_code
+    )
+    background_tasks.add_task(
+        broadcast_web_push,
+        "📍 Live Location Check Requested",
+        "Admin requested your current GPS location. Tap to open app and confirm.",
+        f"/app?locping={request_id}",
+        emp_code,
+    )
+
+    return {"status": "ok", "request": req_obj, "pushQueued": push_targets}
+
+
+@router.post("/location/respond")
+async def respond_on_demand_location(payload: LocationRespondPayload):
+    """Receives fresh single-shot GPS coordinates (or error) from an employee device."""
+    global _store_version, _store_updated_at
+    emp_code = (payload.employeeCode or "").strip().upper()
+    if not emp_code:
+        raise HTTPException(status_code=400, detail="employeeCode is required")
+
+    await _ensure_store_loaded()
+    now_ms = int(time.time() * 1000)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    location_requests = _store_cache.setdefault("locationRequests", {})
+    existing_req = location_requests.get(emp_code)
+
+    if payload.error:
+        if isinstance(existing_req, dict):
+            existing_req["status"] = "FAILED"
+            existing_req["errorMessage"] = payload.error
+            existing_req["updatedAt"] = now_iso
+        _store_version += 1
+        _store_updated_at = now_iso
+        _save_store_to_disk()
+        await save_store_to_postgres()
+        return {"status": "failed", "error": payload.error}
+
+    if payload.lat is None or payload.lng is None:
+        raise HTTPException(status_code=400, detail="Valid lat and lng are required")
+    if not (math.isfinite(payload.lat) and math.isfinite(payload.lng)):
+        raise HTTPException(status_code=400, detail="Coordinates must be finite numbers")
+    if not (-90.0 <= payload.lat <= 90.0 and -180.0 <= payload.lng <= 180.0):
+        raise HTTPException(status_code=422, detail="Coordinates out of valid lat/lng bounds")
+
+    resp_obj = {
+        "requestId": payload.requestId,
+        "employeeCode": emp_code,
+        "lat": float(payload.lat),
+        "lng": float(payload.lng),
+        "accuracy": float(payload.accuracy) if payload.accuracy is not None else None,
+        "capturedAt": payload.capturedAt or now_iso,
+        "respondedTimestamp": now_ms,
+        "source": "ON_DEMAND_GPS",
+    }
+    _store_cache.setdefault("locationResponses", {})[emp_code] = resp_obj
+
+    if isinstance(existing_req, dict) and (not payload.requestId or existing_req.get("requestId") == payload.requestId):
+        existing_req["status"] = "COMPLETED"
+        existing_req["respondedAt"] = now_iso
+
+    _, sess = _find_case_insensitive_dict_item(_store_cache.get("activeSessions", {}), emp_code)
+    if isinstance(sess, dict):
+        sess["lastPingTimestamp"] = now_ms
+        sess["lastSeenAt"] = now_iso
+        sess["lastLocation"] = {
+            "lat": resp_obj["lat"],
+            "lng": resp_obj["lng"],
+            "accuracy": resp_obj["accuracy"],
+            "capturedAt": resp_obj["capturedAt"],
+        }
+
+    _, shift = _find_case_insensitive_dict_item(_store_cache.get("activeShifts", {}), emp_code)
+    if isinstance(shift, dict):
+        shift["latitude"] = resp_obj["lat"]
+        shift["longitude"] = resp_obj["lng"]
+        if resp_obj["accuracy"] is not None:
+            shift["accuracyM"] = round(resp_obj["accuracy"])
+        settings = _store_cache.get("settings") or {}
+        if settings.get("latitude") is not None and settings.get("longitude") is not None:
+            shift["distanceM"] = round(_haversine_distance_m(resp_obj["lat"], resp_obj["lng"], float(settings["latitude"]), float(settings["longitude"])))
+        shift["lastActivityTimestamp"] = now_ms
+        shift["lastActivityDescription"] = "On-Demand GPS Ping"
+
+    _store_version += 1
+    _store_updated_at = now_iso
+    _save_store_to_disk()
+    await save_store_to_postgres()
+    return {"status": "ok", "location": resp_obj}
+
+
+@router.get("/location/status/{emp_code}")
+async def get_employee_location_status(emp_code: str):
+    """Returns real on-demand GPS response and last known device/shift coordinates without faking shop coordinates."""
+    code = (emp_code or "").strip().upper()
+    if not code:
+        raise HTTPException(status_code=400, detail="emp_code is required")
+
+    await _ensure_store_loaded()
+    req = (_store_cache.get("locationRequests") or {}).get(code)
+    resp = (_store_cache.get("locationResponses") or {}).get(code)
+    _, sess = _find_case_insensitive_dict_item(_store_cache.get("activeSessions", {}), code)
+    _, shift = _find_case_insensitive_dict_item(_store_cache.get("activeShifts", {}), code)
+    settings = _store_cache.get("settings") or {}
+    shop_lat = settings.get("latitude")
+    shop_lng = settings.get("longitude")
+
+    def _enrich_distance(loc: Optional[Dict[str, Any]]):
+        if not isinstance(loc, dict) or loc.get("lat") is None or loc.get("lng") is None:
+            return None
+        copy_loc = dict(loc)
+        if shop_lat is not None and shop_lng is not None:
+            copy_loc["distanceM"] = round(_haversine_distance_m(float(copy_loc["lat"]), float(copy_loc["lng"]), float(shop_lat), float(shop_lng)))
+        return copy_loc
+
+    live_location = None
+    if isinstance(resp, dict) and resp.get("lat") is not None and resp.get("lng") is not None:
+        is_fresh = False
+        if isinstance(req, dict) and req.get("requestedTimestamp"):
+            is_fresh = int(resp.get("respondedTimestamp") or 0) >= int(req["requestedTimestamp"])
+        else:
+            is_fresh = (time.time() * 1000 - int(resp.get("respondedTimestamp") or 0)) < 120_000
+        if is_fresh:
+            live_location = _enrich_distance(resp)
+
+    last_known = None
+    if isinstance(resp, dict) and resp.get("lat") is not None and resp.get("lng") is not None:
+        last_known = _enrich_distance(resp)
+    elif isinstance(sess, dict) and isinstance(sess.get("lastLocation"), dict):
+        last_known = _enrich_distance({**sess["lastLocation"], "source": "SESSION_LAST_KNOWN"})
+    elif isinstance(shift, dict) and shift.get("latitude") is not None and shift.get("longitude") is not None:
+        last_known = _enrich_distance({
+            "lat": float(shift["latitude"]),
+            "lng": float(shift["longitude"]),
+            "accuracy": shift.get("accuracyM"),
+            "capturedAt": shift.get("checkInTime"),
+            "source": shift.get("lastActivityDescription") or "SHIFT_CHECK_IN",
+        })
+
+    req_status = req.get("status") if isinstance(req, dict) else "IDLE"
+    if live_location and req_status == "PENDING":
+        req_status = "COMPLETED"
+
+    return {
+        "employeeCode": code,
+        "status": req_status,
+        "request": req,
+        "liveLocation": live_location,
+        "lastKnownLocation": last_known,
+        "activeSession": sess,
     }

@@ -334,7 +334,7 @@ export default function EmployeeHomePage() {
       employeeCode: effectiveCode,
       employeeName: effectiveName,
       department: currentEmployeeProfile?.department || "Operations",
-      distanceM: distanceMeters || 15,
+      distanceM: distanceMeters ?? 15,
       verifiedViaQR: isQrValid,
       latitude: userCoords?.lat,
       longitude: userCoords?.lng,

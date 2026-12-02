@@ -7,7 +7,8 @@ import { Home, Clock, CheckSquare, Package, Bell, Calendar } from "lucide-react"
 import { cn } from "@/lib/utils";
 import { useLanguage } from "@/lib/i18n";
 import { useAuth } from "@/lib/hooks/use-auth";
-import { getCRMStore, subscribeToCRMStore, CRMStoreData } from "@/lib/store";
+import { getCRMStore, subscribeToCRMStore } from "@/lib/store";
+import { pullStoreFromCloud, respondEmployeeLocationPing } from "@/lib/syncEngine";
 import {
   sendSystemPhoneNotification,
   ensureWebPushSubscribed,
@@ -42,6 +43,7 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
   const [hasPendingTasks, setHasPendingTasks] = useState(false);
   const [hasUnclaimedOrders, setHasUnclaimedOrders] = useState(false);
   const lastReminderRef = useRef<number>(0);
+  const respondedLocReqRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!isLoading && !user) {
@@ -56,21 +58,34 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
     }
   }, []);
 
-  // Single Device Session Lock Listener (Auto-logout if logged in on another device)
+  // Single Device Session Lock Listener (Auto-logout if session claimed elsewhere or unlocked by Admin)
   useEffect(() => {
     if (!user || user.role === "ADMIN") return;
-    const empCode = user.employee_id || user.id;
+    const empCode = (user.employee_id || user.id || "").trim().toUpperCase();
     if (!empCode) return;
 
     const checkDeviceSession = () => {
       const store = getCRMStore();
-      const activeSession = store.activeSessions?.[empCode] || store.activeSessions?.[empCode.toUpperCase()];
-      const localSessionId = user.sessionId || (typeof window !== "undefined" ? localStorage.getItem("wcrm_session_id") : null);
+      const activeSession = store.activeSessions?.[empCode];
+      const localSessionId =
+        user.sessionId ||
+        (typeof window !== "undefined" ? localStorage.getItem("wcrm_session_id") : null);
+      const verifiedLock =
+        typeof window !== "undefined" ? localStorage.getItem("wcrm_lock_verified") : null;
 
-      if (activeSession && localSessionId && activeSession.sessionId !== localSessionId) {
-        // Another phone logged in!
+      const mismatch = Boolean(
+        activeSession && localSessionId && activeSession.sessionId !== localSessionId
+      );
+      const unlockedByAdmin = Boolean(
+        localSessionId &&
+          verifiedLock === localSessionId &&
+          store.activeSessions &&
+          !activeSession
+      );
+
+      if (mismatch || unlockedByAdmin) {
         setSessionTerminated(true);
-        logout();
+        void logout();
       }
     };
 
@@ -78,6 +93,58 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
     const unsubscribe = subscribeToCRMStore(checkDeviceSession);
     return () => unsubscribe();
   }, [user, logout]);
+
+  // On-Demand Location Ping Listener (Single-shot GPS only when Admin requests Track)
+  useEffect(() => {
+    if (!user || user.role === "ADMIN") return;
+    const empCode = (user.employee_id || user.id || "").trim().toUpperCase();
+    if (!empCode) return;
+
+    const handlePendingLocationPing = () => {
+      const store = getCRMStore();
+      const req = store.locationRequests?.[empCode];
+      if (!req || req.status !== "PENDING" || !req.requestId) return;
+      if (respondedLocReqRef.current === req.requestId) return;
+      if (Date.now() - req.requestedTimestamp > 5 * 60 * 1000) return;
+
+      respondedLocReqRef.current = req.requestId;
+
+      if (typeof navigator === "undefined" || !("geolocation" in navigator)) {
+        void respondEmployeeLocationPing({
+          employeeCode: empCode,
+          requestId: req.requestId,
+          error: "Geolocation unsupported on this device.",
+        });
+        return;
+      }
+
+      navigator.geolocation.getCurrentPosition(
+        async (pos) => {
+          await respondEmployeeLocationPing({
+            employeeCode: empCode,
+            requestId: req.requestId,
+            lat: pos.coords.latitude,
+            lng: pos.coords.longitude,
+            accuracy: pos.coords.accuracy,
+          });
+          await pullStoreFromCloud(true);
+        },
+        async (err) => {
+          await respondEmployeeLocationPing({
+            employeeCode: empCode,
+            requestId: req.requestId,
+            error: err?.message || "GPS permission denied or unavailable.",
+          });
+          await pullStoreFromCloud(true);
+        },
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+      );
+    };
+
+    handlePendingLocationPing();
+    const unsub = subscribeToCRMStore(handlePendingLocationPing);
+    return () => unsub();
+  }, [user]);
 
     // Ensure WebPush subscription is active
   useEffect(() => {

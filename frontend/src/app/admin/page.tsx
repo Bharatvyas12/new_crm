@@ -129,7 +129,7 @@ export default function AdminDashboardPage() {
       checkIn: live.checkInTime,
       hours: `${live.workedHours}h`,
       status: live.isOnBreak ? "On Break" : "Active Shift",
-      geofence: `${live.distanceM}m from shop`,
+      geofence: live.distanceM != null ? `${live.distanceM}m from shop` : "Shop Verified",
       phone: emp.phone,
     };
   });
@@ -270,7 +270,7 @@ export default function AdminDashboardPage() {
                     {Math.floor(st.inactiveMinutes / 60)}h {st.inactiveMinutes % 60}m idle
                   </span>
                   <Link
-                    href="/admin/employees"
+                    href={`/admin/employees?track=${encodeURIComponent(st.employeeCode)}`}
                     className="text-[10px] text-blue-600 font-bold hover:underline mt-0.5 inline-block"
                   >
                     📍 {lang === "hi" ? "लोकेशन जांचें" : "Track GPS"}

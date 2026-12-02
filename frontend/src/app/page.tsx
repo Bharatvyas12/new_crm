@@ -6,8 +6,8 @@ import Link from "next/link";
 import { useAuth } from "@/lib/hooks/use-auth";
 import { useLanguage } from "@/lib/i18n";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
-import { getCRMStore, EmployeeItem, CRMStoreData, registerActiveSessionInStore, STORAGE_KEY } from "@/lib/store";
-import { pullStoreFromCloud, getApiBaseUrl } from "@/lib/syncEngine";
+import { getCRMStore, EmployeeItem, registerActiveSessionInStore, STORAGE_KEY } from "@/lib/store";
+import { getApiBaseUrl, claimSessionLock } from "@/lib/syncEngine";
 import { unlockAudio } from "@/lib/phoneNotifications";
 import { Lock, ArrowRight, ShieldCheck, AlertTriangle, RefreshCw } from "lucide-react";
 
@@ -211,6 +211,79 @@ export default function LoginPage() {
       inputPass.toLowerCase() === (matched?.code || "").toLowerCase() ||
       (matched?.phone && inputPass.slice(-4) === matched.phone.slice(-4));
 
+    const attemptEmployeeLogin = async (empData: {
+      id: string;
+      code: string;
+      name: string;
+      email: string;
+    }) => {
+      const canonicalCode = empData.code.trim().toUpperCase();
+      const sessionId = `sess_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+      const deviceName =
+        typeof navigator !== "undefined"
+          ? navigator.userAgent.includes("Mobile")
+            ? "Mobile Phone"
+            : "Browser"
+          : "Device";
+
+      const claim = await claimSessionLock({
+        employeeCode: canonicalCode,
+        employeeName: empData.name,
+        sessionId,
+        deviceName,
+        role: "EMPLOYEE",
+      });
+
+      if (!claim.ok) {
+        setIsSubmitting(false);
+        if (claim.conflict) {
+          const formattedTime = claim.loggedInAt
+            ? new Date(claim.loggedInAt).toLocaleString([], {
+                day: "2-digit",
+                month: "short",
+                hour: "2-digit",
+                minute: "2-digit",
+              })
+            : "";
+          setErrorMessage(
+            lang === "hi"
+              ? `यह अकाउंट (${canonicalCode}) पहले से "${claim.deviceName || "अन्य डिवाइस"}" पर लॉगिन है${formattedTime ? ` (${formattedTime})` : ""}। पहले उस डिवाइस से लॉग आउट करें या एडमिन से अनलॉक कराएं।`
+              : `Account ${canonicalCode} is already active on "${claim.deviceName || "another device"}"${formattedTime ? ` (since ${formattedTime})` : ""}. Log out from Device 1 first or ask Admin to unlock.`
+          );
+        } else {
+          setErrorMessage(
+            lang === "hi"
+              ? "सर्वर से डिवाइस लॉक सत्यापित नहीं हो सका। कृपया इंटरनेट जांचें और पुनः प्रयास करें।"
+              : claim.message || "Unable to verify device lock with server. Please check your connection and try again."
+          );
+        }
+        return;
+      }
+
+      if (typeof window !== "undefined") {
+        localStorage.setItem("wcrm_lock_verified", sessionId);
+      }
+
+      const session = registerActiveSessionInStore({
+        employeeCode: canonicalCode,
+        employeeName: empData.name,
+        deviceName,
+        sessionId,
+      });
+
+      login({
+        id: empData.id,
+        email: empData.email,
+        full_name: empData.name,
+        name: empData.name,
+        role: "EMPLOYEE",
+        employee_id: canonicalCode,
+        sessionId: session.sessionId,
+      });
+      setIsSubmitting(false);
+      router.push("/app");
+    };
+
     if (matched) {
       const validPass = (matched.initialPassword || "Emp@2026").trim();
       const isPassCorrect =
@@ -220,46 +293,24 @@ export default function LoginPage() {
         isStandardPass;
 
       if (isPassCorrect) {
-        const session = registerActiveSessionInStore({
-          employeeCode: matched.code,
-          employeeName: matched.name,
-          deviceName: typeof navigator !== "undefined" ? (navigator.userAgent.includes("Mobile") ? "Mobile Phone" : "Browser") : "Device",
-        });
-
-        login({
+        await attemptEmployeeLogin({
           id: matched.id,
-          email: matched.email,
-          full_name: matched.name,
+          code: matched.code,
           name: matched.name,
-          role: "EMPLOYEE",
-          employee_id: matched.code,
-          sessionId: session.sessionId,
+          email: matched.email,
         });
-        setIsSubmitting(false);
-        router.push("/app");
         return;
       }
     } else if (cleanInputId.startsWith("e") || cleanInputId.startsWith("emp") || /^\d{1,3}$/.test(cleanInputId)) {
       // Dynamic fallback for employees: E001 to E015 or newly provisioned employee codes
       if (isStandardPass) {
         const empCode = inputId.toUpperCase();
-        const session = registerActiveSessionInStore({
-          employeeCode: empCode,
-          employeeName: `Staff Member (${empCode})`,
-          deviceName: typeof navigator !== "undefined" ? (navigator.userAgent.includes("Mobile") ? "Mobile Phone" : "Browser") : "Device",
-        });
-
-        login({
+        await attemptEmployeeLogin({
           id: `emp-${cleanInputId}`,
-          email: `${cleanInputId}@crm.com`,
-          full_name: `Staff Member (${empCode})`,
+          code: empCode,
           name: `Staff Member (${empCode})`,
-          role: "EMPLOYEE",
-          employee_id: empCode,
-          sessionId: session.sessionId,
+          email: `${cleanInputId}@crm.com`,
         });
-        setIsSubmitting(false);
-        router.push("/app");
         return;
       }
     }

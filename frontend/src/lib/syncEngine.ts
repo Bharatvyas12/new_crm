@@ -478,6 +478,11 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
           }, 300);
         }
 
+        // Server-authoritative device lock & on-demand location ping state
+        payload.data.activeSessions = payload.data.activeSessions || {};
+        payload.data.locationRequests = payload.data.locationRequests || {};
+        payload.data.locationResponses = payload.data.locationResponses || {};
+
         // Save safely merged store to local storage
         localStorage.setItem(STORAGE_KEY, JSON.stringify(payload.data));
 
@@ -641,5 +646,168 @@ export const resetAndResyncFromCloud = async (): Promise<boolean> => {
   } catch {
     window.location.reload();
     return false;
+  }
+};
+
+export interface ClaimSessionResponse {
+  ok: boolean;
+  conflict?: boolean;
+  exempt?: boolean;
+  networkError?: boolean;
+  deviceName?: string;
+  loggedInAt?: string;
+  message?: string;
+}
+
+export const claimSessionLock = async (params: {
+  employeeCode: string;
+  employeeName?: string;
+  sessionId: string;
+  deviceName?: string;
+  role?: string;
+}): Promise<ClaimSessionResponse> => {
+  try {
+    const res = await fetch(`${getApiBaseUrl()}/sync/session/claim`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...NO_CACHE_HEADERS },
+      body: JSON.stringify(params),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (res.status === 409) {
+      const detail = body?.detail && typeof body.detail === "object" ? body.detail : {};
+      return {
+        ok: false,
+        conflict: true,
+        deviceName: detail.deviceName || "another device",
+        loggedInAt: detail.loggedInAt || "",
+        message: detail.message || "Already logged in on another device.",
+      };
+    }
+    if (!res.ok) {
+      return { ok: false, message: body?.detail || "Failed to claim session lock." };
+    }
+    return { ok: true, exempt: Boolean(body?.exempt) };
+  } catch {
+    return { ok: false, networkError: true, message: "Network error verifying device lock." };
+  }
+};
+
+export const releaseSessionLock = async (params: {
+  employeeCode: string;
+  sessionId?: string;
+  force?: boolean;
+}): Promise<boolean> => {
+  try {
+    const res = await fetch(`${getApiBaseUrl()}/sync/session/release`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...NO_CACHE_HEADERS },
+      body: JSON.stringify(params),
+    });
+    if (res.ok) {
+      pullStoreFromCloud(true).catch(() => {});
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+};
+
+export interface LocationRequestDispatchResult {
+  ok: boolean;
+  requestId?: string;
+  pushQueued?: number;
+  error?: string;
+}
+
+export const requestEmployeeLocationPing = async (
+  employeeCode: string,
+  requestedBy: string = "Admin"
+): Promise<LocationRequestDispatchResult> => {
+  try {
+    const res = await fetch(`${getApiBaseUrl()}/sync/location/request`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...NO_CACHE_HEADERS },
+      body: JSON.stringify({ employeeCode, requestedBy }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, error: body?.detail || "Failed to dispatch location request." };
+    }
+    return {
+      ok: true,
+      requestId: body?.request?.requestId,
+      pushQueued: typeof body?.pushQueued === "number" ? body.pushQueued : 0,
+    };
+  } catch {
+    return { ok: false, error: "Network error dispatching location ping." };
+  }
+};
+
+export const respondEmployeeLocationPing = async (params: {
+  employeeCode: string;
+  requestId?: string;
+  lat?: number;
+  lng?: number;
+  accuracy?: number;
+  error?: string;
+}): Promise<boolean> => {
+  try {
+    const res = await fetch(`${getApiBaseUrl()}/sync/location/respond`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...NO_CACHE_HEADERS },
+      body: JSON.stringify({
+        ...params,
+        capturedAt: new Date().toISOString(),
+      }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+};
+
+export interface RemoteLocationSnapshot {
+  lat: number;
+  lng: number;
+  accuracy?: number | null;
+  distanceM?: number;
+  capturedAt?: string;
+  respondedTimestamp?: number;
+  source?: string;
+}
+
+export interface EmployeeLocationStatusResponse {
+  employeeCode: string;
+  status: "IDLE" | "PENDING" | "COMPLETED" | "FAILED" | "TIMEOUT";
+  request?: {
+    requestId: string;
+    requestedAt: string;
+    requestedTimestamp: number;
+    status: string;
+    errorMessage?: string;
+  } | null;
+  liveLocation?: RemoteLocationSnapshot | null;
+  lastKnownLocation?: RemoteLocationSnapshot | null;
+  activeSession?: {
+    sessionId: string;
+    deviceName?: string;
+    loggedInAt?: string;
+    lastSeenAt?: string;
+  } | null;
+}
+
+export const fetchEmployeeLocationStatus = async (
+  employeeCode: string
+): Promise<EmployeeLocationStatusResponse | null> => {
+  try {
+    const res = await fetch(`${getApiBaseUrl()}/sync/location/status/${encodeURIComponent(employeeCode)}`, {
+      headers: { ...NO_CACHE_HEADERS },
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as EmployeeLocationStatusResponse;
+  } catch {
+    return null;
   }
 };

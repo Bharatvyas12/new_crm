@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
   Plus,
   Search,
@@ -24,22 +24,28 @@ import {
   UserCheck,
   UserX,
   Lock,
+  Unlock,
+  RefreshCw,
   Sparkles,
   MapPin,
   Navigation,
-  Compass,
-  ExternalLink,
 } from "lucide-react";
 import {
   getCRMStore,
   saveCRMStore,
   subscribeToCRMStore,
+  clearActiveSessionInStore,
   EmployeeItem,
   CRMStoreData,
-  ActiveShiftState,
   getInactiveStaffList,
   getEmployeeLiveStatus,
 } from "@/lib/store";
+import {
+  requestEmployeeLocationPing,
+  fetchEmployeeLocationStatus,
+  releaseSessionLock,
+  EmployeeLocationStatusResponse,
+} from "@/lib/syncEngine";
 import { useLanguage } from "@/lib/i18n";
 
 export const DEPARTMENTS = [
@@ -58,6 +64,14 @@ export default function EmployeesPage() {
   const { lang } = useLanguage();
   const [storeData, setStoreData] = useState<CRMStoreData | null>(null);
   const [trackingEmployee, setTrackingEmployee] = useState<EmployeeItem | null>(null);
+  const [pingNonce, setPingNonce] = useState(0);
+  const [trackPingLoading, setTrackPingLoading] = useState(false);
+  const [trackPushQueued, setTrackPushQueued] = useState(0);
+  const [trackTimedOut, setTrackTimedOut] = useState(false);
+  const [trackError, setTrackError] = useState<string | null>(null);
+  const [remoteLocStatus, setRemoteLocStatus] = useState<EmployeeLocationStatusResponse | null>(null);
+  const [unlockingCode, setUnlockingCode] = useState<string | null>(null);
+  const autoTrackHandledRef = useRef<string | null>(null);
   const [employees, setEmployees] = useState<EmployeeItem[]>([]);
   const [statusFilter, setStatusFilter] = useState("Any");
   const [deptFilter, setDeptFilter] = useState("All");
@@ -98,6 +112,113 @@ export default function EmployeesPage() {
 
   const inactiveStaff = storeData ? getInactiveStaffList(storeData, 2) : [];
   const inactiveCodesSet = new Set(inactiveStaff.map((s) => (s.employeeCode || "").toUpperCase()));
+
+  const startOnDemandTrack = useCallback((emp: EmployeeItem) => {
+    setStoreData(getCRMStore());
+    setTrackingEmployee(emp);
+    setTrackPingLoading(true);
+    setTrackTimedOut(false);
+    setTrackError(null);
+    setTrackPushQueued(0);
+    setRemoteLocStatus(null);
+    setPingNonce((n) => n + 1);
+  }, []);
+
+  // Auto-open Track Modal if navigated from Dashboard with ?track=EMPCODE
+  useEffect(() => {
+    if (typeof window === "undefined" || employees.length === 0) return;
+    const params = new URLSearchParams(window.location.search);
+    const trackCode = (params.get("track") || "").trim().toUpperCase();
+    if (!trackCode || autoTrackHandledRef.current === trackCode) return;
+    const targetEmp = employees.find((e) => (e.code || "").trim().toUpperCase() === trackCode);
+    if (targetEmp) {
+      autoTrackHandledRef.current = trackCode;
+      const timer = setTimeout(() => {
+        startOnDemandTrack(targetEmp);
+      }, 0);
+      return () => clearTimeout(timer);
+    }
+  }, [employees, startOnDemandTrack]);
+
+  // Execute On-Demand Location Ping & Poll for Response while Track modal is open
+  useEffect(() => {
+    if (!trackingEmployee || pingNonce === 0) return;
+    let cancelled = false;
+    const empCode = trackingEmployee.code;
+    const startedAt = Date.now();
+    let pollTimer: NodeJS.Timeout | null = null;
+
+    const runPing = async () => {
+      const dispatch = await requestEmployeeLocationPing(empCode, "Admin");
+      if (cancelled) return;
+      if (!dispatch.ok) {
+        setTrackPingLoading(false);
+        setTrackError(dispatch.error || "Failed to send location ping.");
+      } else {
+        setTrackPushQueued(dispatch.pushQueued || 0);
+      }
+
+      const pollStatus = async () => {
+        if (cancelled) return;
+        const statusRes = await fetchEmployeeLocationStatus(empCode);
+        if (cancelled) return;
+        if (statusRes) {
+          setRemoteLocStatus(statusRes);
+          if (statusRes.status === "COMPLETED" && statusRes.liveLocation) {
+            setTrackPingLoading(false);
+            setTrackTimedOut(false);
+            if (pollTimer) clearInterval(pollTimer);
+            return;
+          }
+          if (statusRes.status === "FAILED") {
+            setTrackPingLoading(false);
+            setTrackError(statusRes.request?.errorMessage || "Device failed to share GPS location.");
+            if (pollTimer) clearInterval(pollTimer);
+            return;
+          }
+        }
+        if (Date.now() - startedAt >= 18000) {
+          setTrackPingLoading(false);
+          setTrackTimedOut(true);
+          if (pollTimer) clearInterval(pollTimer);
+        }
+      };
+
+      await pollStatus();
+      pollTimer = setInterval(pollStatus, 1500);
+    };
+
+    void runPing();
+
+    return () => {
+      cancelled = true;
+      if (pollTimer) clearInterval(pollTimer);
+    };
+  }, [trackingEmployee, pingNonce]);
+
+  const handleForceUnlockDevice = async (emp: EmployeeItem) => {
+    const code = (emp.code || "").trim().toUpperCase();
+    if (!code) return;
+    if (
+      !confirm(
+        lang === "hi"
+          ? `क्या आप वाकई ${emp.name} (${code}) को उनके वर्तमान मोबाइल से लॉग आउट (Unlock) करना चाहते हैं?`
+          : `Force logout & unlock device session for ${emp.name} (${code})?`
+      )
+    ) {
+      return;
+    }
+    setUnlockingCode(code);
+    clearActiveSessionInStore(code);
+    await releaseSessionLock({ employeeCode: code, force: true });
+    setStoreData(getCRMStore());
+    setUnlockingCode(null);
+    showToast(
+      lang === "hi"
+        ? `✓ ${emp.name} (${code}) का डिवाइस लॉक हटा दिया गया है। अब वे नए डिवाइस पर लॉगिन कर सकते हैं।`
+        : `✓ Device session unlocked for ${emp.name} (${code}).`
+    );
+  };
   const [showAddModal, setShowAddModal] = useState(false);
   const [selectedEmployee, setSelectedEmployee] = useState<EmployeeItem | null>(null);
   const [isEditMode, setIsEditMode] = useState(false);
@@ -481,6 +602,19 @@ export default function EmployeesPage() {
                         ⚠️ {lang === "hi" ? "2h+ निष्क्रिय" : "Idle 2h+"}
                       </span>
                     )}
+                    {(() => {
+                      const activeSess = storeData?.activeSessions?.[(emp.code || "").trim().toUpperCase()];
+                      if (!activeSess) return null;
+                      return (
+                        <span
+                          className="mt-1 inline-flex items-center gap-1 text-[9px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 rounded"
+                          title={`Logged in since ${activeSess.loggedInAt || ""}`}
+                        >
+                          <Lock size={9} />
+                          {activeSess.deviceName || "Locked"}
+                        </span>
+                      );
+                    })()}
                   </td>
                   <td className="py-3.5 px-5 font-mono text-xs font-semibold text-slate-800">
                     ₹{emp.baseSalary ? emp.baseSalary.toLocaleString() : "—"}
@@ -496,15 +630,30 @@ export default function EmployeesPage() {
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          setStoreData(getCRMStore());
-                          setTrackingEmployee(emp);
+                          startOnDemandTrack(emp);
                         }}
                         className="px-2.5 py-1.5 bg-blue-50 hover:bg-blue-100 text-[#1a73e8] border border-blue-200 rounded-xl text-xs font-bold transition-all flex items-center gap-1 cursor-pointer shadow-2xs shrink-0"
-                        title={lang === "hi" ? "करंट लोकेशन देखें" : "View Current Location"}
+                        title={lang === "hi" ? "ऑन-डिमांड करंट लोकेशन पिंग करें" : "Request Live GPS Location"}
                       >
                         <MapPin size={13} className="text-blue-600" />
                         <span>{lang === "hi" ? "लोकेशन" : "Track"}</span>
                       </button>
+
+                      {storeData?.activeSessions?.[(emp.code || "").trim().toUpperCase()] && (
+                        <button
+                          type="button"
+                          disabled={unlockingCode === (emp.code || "").trim().toUpperCase()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleForceUnlockDevice(emp);
+                          }}
+                          className="px-2 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold transition-all flex items-center gap-1 cursor-pointer shadow-2xs shrink-0"
+                          title={lang === "hi" ? "डिवाइस लॉक हटाएं / फ़ोर्स लॉगआउट" : "Force Logout / Unlock Device"}
+                        >
+                          <Unlock size={13} />
+                          <span className="hidden xl:inline">{lang === "hi" ? "अनलॉक" : "Unlock"}</span>
+                        </button>
+                      )}
 
                       <button
                         onClick={() => {
@@ -1006,13 +1155,21 @@ export default function EmployeesPage() {
       {/* ON-DEMAND LIVE GPS TRACKING & FREE GOOGLE MAP MODAL */}
       {trackingEmployee && (() => {
         const emp = trackingEmployee;
+        const empCodeUpper = (emp.code || "").trim().toUpperCase();
         const currentStore = storeData || getCRMStore();
         const live = getEmployeeLiveStatus(currentStore, emp.code, emp.name);
         const isCheckedIn = live.isOnDuty;
-        const empLat = live.latitude;
-        const empLng = live.longitude;
-        const distM = live.distanceM;
-        const isIdle = inactiveCodesSet.has((emp.code || "").toUpperCase());
+        const activeSess =
+          remoteLocStatus?.activeSession || currentStore.activeSessions?.[empCodeUpper];
+        const remoteLoc =
+          remoteLocStatus?.liveLocation || remoteLocStatus?.lastKnownLocation || null;
+        const empLat = remoteLoc?.lat ?? live.latitude;
+        const empLng = remoteLoc?.lng ?? live.longitude;
+        const empAcc = remoteLoc?.accuracy ?? live.accuracyM;
+        const capturedAt = remoteLoc?.capturedAt || live.lastLocationCapturedAt;
+        const distM = remoteLoc?.distanceM ?? live.distanceM;
+        const isFreshPing = Boolean(remoteLocStatus?.liveLocation);
+        const isIdle = inactiveCodesSet.has(empCodeUpper);
 
         return (
           <div className="fixed inset-0 z-100 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150">
@@ -1025,7 +1182,7 @@ export default function EmployeesPage() {
                   </div>
                   <div>
                     <h3 className="text-base font-bold text-slate-900">
-                      {lang === "hi" ? "करंट लोकेशन ट्रैकिंग" : "Current Location Tracking"}
+                      {lang === "hi" ? "ऑन-डिमांड लाइव लोकेशन" : "On-Demand Location Tracking"}
                     </h3>
                     <p className="text-xs text-slate-500 font-mono">
                       {emp.name} ({emp.code}) • {emp.designation || emp.department}
@@ -1041,7 +1198,58 @@ export default function EmployeesPage() {
                 </button>
               </div>
 
-              {/* Status & Attendance Timing Info */}
+              {/* On-Demand Ping Status Banner */}
+              {trackPingLoading ? (
+                <div className="p-3 bg-blue-50 border border-blue-200 rounded-2xl text-xs text-blue-900 flex items-center gap-2.5">
+                  <RefreshCw size={15} className="text-blue-600 animate-spin shrink-0" />
+                  <div>
+                    <p className="font-bold">
+                      {lang === "hi"
+                        ? "कर्मचारी के डिवाइस से ताज़ा GPS पिंग किया जा रहा है..."
+                        : "Pinging employee device for fresh live GPS..."}
+                    </p>
+                    <p className="text-[11px] text-blue-700 mt-0.5">
+                      {trackPushQueued > 0
+                        ? (lang === "hi"
+                            ? `🔔 बैकग्राउंड पुश अलर्ट भेजा गया (${trackPushQueued} डिवाइस)। ऐप रिस्पॉन्स की प्रतीक्षा है...`
+                            : `🔔 Web Push wake-up sent (${trackPushQueued} subscription). Waiting for device GPS...`)
+                        : (lang === "hi"
+                            ? "सक्रिय ऐप से रिस्पॉन्स की प्रतीक्षा है (कोई बैकग्राउंड ट्रैकिंग नहीं)..."
+                            : "Waiting for active employee app response (no background tracking)...")}
+                    </p>
+                  </div>
+                </div>
+              ) : isFreshPing ? (
+                <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-2xl text-xs text-emerald-900 flex items-center gap-2">
+                  <CheckCircle2 size={15} className="text-emerald-600 shrink-0" />
+                  <span className="font-bold">
+                    {lang === "hi"
+                      ? "✓ डिवाइस से अभी लाइव GPS प्राप्त हुआ!"
+                      : "✓ Fresh live GPS received from employee device!"}
+                  </span>
+                </div>
+              ) : (trackTimedOut || trackError) ? (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-2xl text-xs text-amber-900 flex items-start gap-2">
+                  <AlertCircle size={15} className="text-amber-600 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">
+                      {trackError ||
+                        (lang === "hi"
+                          ? "फोन से तुरंत रिस्पॉन्स नहीं मिला (स्क्रीन लॉक / ऑफलाइन / GPS बंद)।"
+                          : "Device did not respond to live ping (screen locked, offline, or GPS denied).")}
+                    </p>
+                    {empLat != null && empLng != null && (
+                      <p className="text-[11px] text-amber-800 mt-0.5">
+                        {lang === "hi"
+                          ? "नीचे अंतिम ज्ञात लोकेशन (Last Known GPS) दिखाई जा रही है।"
+                          : "Showing last known recorded GPS location below."}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Status, Attendance & Device Lock Info */}
               <div className="grid grid-cols-2 gap-2.5 text-xs">
                 <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200/80 space-y-1">
                   <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
@@ -1057,24 +1265,52 @@ export default function EmployeesPage() {
                             : (lang === "hi" ? "कार्यरत (Active on Duty)" : "Active on Duty")}
                         </span>
                       </>
+                    ) : activeSess ? (
+                      <>
+                        <span className="w-2 h-2 rounded-full bg-indigo-500" />
+                        <span className="text-indigo-700">
+                          {lang === "hi" ? "लॉगिन (चेक-इन नहीं)" : "Logged In (Not Checked In)"}
+                        </span>
+                      </>
                     ) : (
                       <>
                         <span className="w-2 h-2 rounded-full bg-slate-400" />
                         <span className="text-slate-500">
-                          {lang === "hi" ? "ऑफलाइन (Not Checked In)" : "Offline (Not Checked In)"}
+                          {lang === "hi" ? "ऑफलाइन (Offline)" : "Offline (Logged Out)"}
                         </span>
                       </>
                     )}
+                  </div>
+                  <div className="text-[10px] text-slate-500 font-mono">
+                    {lang === "hi" ? "चेक-इन:" : "Check-In:"} {isCheckedIn ? live.checkInTime : "—"}
                   </div>
                 </div>
 
                 <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200/80 space-y-1">
                   <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
-                    {lang === "hi" ? "हाज़िरी समय" : "ATTENDANCE TIME"}
+                    {lang === "hi" ? "डिवाइस लॉक स्थिति" : "DEVICE LOCK"}
                   </span>
-                  <div className="font-mono font-bold text-slate-800">
-                    {isCheckedIn ? live.checkInTime : "—"}
-                  </div>
+                  {activeSess ? (
+                    <div className="space-y-1.5">
+                      <div className="font-bold text-indigo-700 flex items-center gap-1">
+                        <Lock size={12} />
+                        <span>{activeSess.deviceName || "Mobile Phone"}</span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={unlockingCode === empCodeUpper}
+                        onClick={() => void handleForceUnlockDevice(emp)}
+                        className="px-2 py-1 bg-amber-100 hover:bg-amber-200 text-amber-900 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <Unlock size={10} />
+                        <span>{lang === "hi" ? "फ़ोर्स अनलॉक" : "Force Unlock"}</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="text-slate-500 font-semibold">
+                      {lang === "hi" ? "कोई सक्रिय लॉक नहीं" : "Unlocked / Logged Out"}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1095,24 +1331,33 @@ export default function EmployeesPage() {
                 </div>
               )}
 
-              {/* Location & Map Display */}
-              {isCheckedIn && empLat && empLng ? (
+              {/* Location & Map Display (Strict Real Coordinates Only - No Shop Fallback) */}
+              {empLat != null && empLng != null ? (
                 <div className="space-y-3">
                   {/* Distance & GPS Reading Details */}
                   <div className="p-3 bg-blue-50/70 border border-blue-200/80 rounded-2xl text-xs space-y-1">
                     <div className="flex items-center justify-between text-blue-900 font-semibold">
-                      <span>{lang === "hi" ? "दुकान से दूरी (परबतसर):" : "Distance from Shop:"}</span>
+                      <span>{lang === "hi" ? "दुकान से दूरी:" : "Distance from Shop:"}</span>
                       <strong className="font-mono font-bold text-blue-800">
-                        {distM <= 15 ? (lang === "hi" ? "दुकान परिसर (10m Geofence)" : "Shop Premises (10m)") : `${distM}m away`}
+                        {distM != null
+                          ? distM <= 15
+                            ? (lang === "hi" ? `दुकान परिसर (${distM}m)` : `Shop Premises (${distM}m)`)
+                            : `${distM}m away`
+                          : "—"}
                       </strong>
                     </div>
                     <div className="flex items-center justify-between text-[11px] text-blue-700">
                       <span>GPS Coordinates:</span>
                       <span className="font-mono">{empLat.toFixed(6)}, {empLng.toFixed(6)}</span>
                     </div>
-                    <div className="text-[10px] text-blue-600 pt-0.5 border-t border-blue-100 flex items-center justify-between">
-                      <span>{lang === "hi" ? "सत्यापन माध्यम:" : "Captured via:"} {live.lastActivityDescription || "GPS Check-In"}</span>
-                      <span>Accuracy: ±{live.accuracyM || 10}m</span>
+                    <div className="text-[10px] text-blue-600 pt-0.5 border-t border-blue-100 flex items-center justify-between gap-2">
+                      <span>
+                        {isFreshPing
+                          ? (lang === "hi" ? "माध्यम: लाइव डिवाइस पिंग" : "Source: Live On-Demand Ping")
+                          : `${lang === "hi" ? "माध्यम:" : "Source:"} ${remoteLoc?.source || live.lastActivityDescription || "Recorded GPS"}`}
+                        {capturedAt ? ` • ${capturedAt.includes("T") ? new Date(capturedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : capturedAt}` : ""}
+                      </span>
+                      <span>{empAcc != null ? `±${Math.round(empAcc)}m` : "Accuracy N/A"}</span>
                     </div>
                   </div>
 
@@ -1144,24 +1389,33 @@ export default function EmployeesPage() {
                   </a>
                 </div>
               ) : (
-                /* Honest Offline State (No Assumptions, No Fake Pins) */
+                /* Honest Empty State (Never Fake Shop Pin) */
                 <div className="p-8 text-center bg-slate-50 border border-slate-200 rounded-2xl space-y-2">
                   <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">
                     <MapPin size={24} />
                   </div>
                   <h4 className="font-bold text-slate-800 text-xs sm:text-sm">
-                    {lang === "hi" ? "आज कोई सक्रिय चेक-इन दर्ज नहीं है" : "No Active Shift Recorded Today"}
+                    {lang === "hi" ? "कोई GPS निर्देशांक उपलब्ध नहीं है" : "No GPS Coordinates Available"}
                   </h4>
                   <p className="text-xs text-slate-500 max-w-xs mx-auto">
                     {lang === "hi"
-                      ? "इस कर्मचारी का आज कोई लाइव GPS सिग्नल उपलब्ध नहीं है। लोकेशन केवल सक्रिय चेक-इन के दौरान जांची जा सकती है।"
-                      : "This employee is currently offline or hasn't checked in yet today. Current GPS is only accessible during active duty."}
+                      ? "इस कर्मचारी से अभी कोई वास्तविक GPS लोकेशन प्राप्त नहीं हुई है (जैसे बिना GPS के QR चेक-इन या ऐप बंद/लोकेशन अनुमति अस्वीकृत)।"
+                      : "No real GPS reading has been captured yet (e.g., QR check-in without GPS, offline device, or location permission denied). Shop coordinates are never shown as fake staff GPS."}
                   </p>
                 </div>
               )}
 
-              {/* Close Button */}
-              <div className="pt-2 flex justify-end border-t border-slate-100">
+              {/* Footer Actions */}
+              <div className="pt-2 flex items-center justify-between border-t border-slate-100 gap-2">
+                <button
+                  type="button"
+                  disabled={trackPingLoading}
+                  onClick={() => startOnDemandTrack(emp)}
+                  className="px-4 py-2 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 text-blue-700 border border-blue-200 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw size={13} className={trackPingLoading ? "animate-spin" : ""} />
+                  <span>{lang === "hi" ? "पुनः पिंग करें" : "Re-Ping GPS"}</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setTrackingEmployee(null)}

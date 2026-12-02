@@ -7,26 +7,69 @@ export const registerActiveSessionInStore = (data: {
   employeeCode: string;
   employeeName: string;
   deviceName?: string;
+  sessionId?: string;
 }): ActiveSessionItem => {
   const store = getCRMStore();
   if (!store.activeSessions) store.activeSessions = {};
 
-  const sessionId = `sess_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+  const canonicalCode = (data.employeeCode || "").trim().toUpperCase();
+  const sessionId = data.sessionId || `sess_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
   const sessionItem: ActiveSessionItem = {
     sessionId,
-    employeeCode: data.employeeCode,
+    employeeCode: canonicalCode || data.employeeCode,
     employeeName: data.employeeName,
     deviceName: data.deviceName || "Mobile Phone",
     loginTimestamp: Date.now(),
     lastPingTimestamp: Date.now(),
+    loggedInAt: new Date().toISOString(),
+    lastSeenAt: new Date().toISOString(),
   };
 
-  store.activeSessions[data.employeeCode] = sessionItem;
-  // Also index by uppercase code
-  store.activeSessions[data.employeeCode.toUpperCase()] = sessionItem;
+  if (canonicalCode) {
+    store.activeSessions[canonicalCode] = sessionItem;
+  } else {
+    store.activeSessions[data.employeeCode] = sessionItem;
+  }
 
   saveCRMStore(store);
   return sessionItem;
+};
+
+export const clearActiveSessionInStore = (employeeCode: string) => {
+  if (!employeeCode) return;
+  const store = getCRMStore();
+  if (!store.activeSessions) return;
+  const norm = employeeCode.trim().toUpperCase();
+  for (const key of Object.keys(store.activeSessions)) {
+    if (key.trim().toUpperCase() === norm) {
+      delete store.activeSessions[key];
+    }
+  }
+  saveCRMStore(store);
+};
+
+// Internal helper to update shift activity timestamp within an active store mutation
+const _touchShiftActivityOnStore = (
+  store: CRMStoreData,
+  employeeCodeOrName: string,
+  description: string
+) => {
+  if (!employeeCodeOrName) return;
+  let shift = findActiveShiftInStore(store, employeeCodeOrName, employeeCodeOrName);
+  if (!shift && store.employees) {
+    const cleanTarget = employeeCodeOrName.trim().toLowerCase();
+    const matchedEmp = store.employees.find(
+      (e) =>
+        (e.code || "").trim().toLowerCase() === cleanTarget ||
+        (e.name || "").trim().toLowerCase() === cleanTarget
+    );
+    if (matchedEmp) {
+      shift = findActiveShiftInStore(store, matchedEmp.code, matchedEmp.name);
+    }
+  }
+  if (!shift || !isShiftForToday(shift)) return;
+  shift.lastActivityTimestamp = Date.now();
+  shift.lastActivityDescription = description;
 };
 
 // Touch employee activity timestamp for Proof-of-Work tracking
@@ -301,6 +344,36 @@ export interface ActiveSessionItem {
   deviceName?: string;
   loginTimestamp: number;
   lastPingTimestamp: number;
+  loggedInAt?: string;
+  lastSeenAt?: string;
+  lastLocation?: {
+    lat: number;
+    lng: number;
+    accuracy?: number;
+    capturedAt?: string;
+  };
+}
+
+export interface LocationRequestItem {
+  requestId: string;
+  employeeCode: string;
+  requestedBy?: string;
+  requestedAt: string;
+  requestedTimestamp: number;
+  status: "PENDING" | "COMPLETED" | "FAILED" | "TIMEOUT";
+  errorMessage?: string;
+  respondedAt?: string;
+}
+
+export interface LocationResponseItem {
+  requestId?: string;
+  employeeCode: string;
+  lat: number;
+  lng: number;
+  accuracy?: number | null;
+  capturedAt: string;
+  respondedTimestamp: number;
+  source?: string;
 }
 
 export interface ActiveShiftState {
@@ -420,6 +493,8 @@ export interface CRMStoreData {
   attendance: AttendanceRecord[];
   activeShifts: Record<string, ActiveShiftState>;
   activeSessions?: Record<string, ActiveSessionItem>;
+  locationRequests?: Record<string, LocationRequestItem>;
+  locationResponses?: Record<string, LocationResponseItem>;
   corrections: CorrectionItem[];
   leaves: LeaveRequest[];
   complaints: ComplaintItem[];
@@ -467,6 +542,9 @@ export const cleanBaselineStore: CRMStoreData = {
     lastUpdated: new Date().toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" }),
   },
   activeShifts: {},
+  activeSessions: {},
+  locationRequests: {},
+  locationResponses: {},
   employees: [
       {
           "id": "1",
@@ -853,6 +931,8 @@ export const getCRMStore = (): CRMStoreData => {
       ...parsed,
       activeShifts: parsed.activeShifts || {},
       activeSessions: parsed.activeSessions || {},
+      locationRequests: parsed.locationRequests || {},
+      locationResponses: parsed.locationResponses || {},
       orders: effectiveOrders,
       tasks: (parsed.tasks && parsed.tasks.length > 0) ? parsed.tasks : (cleanBaselineStore.tasks || []),
       attendance: (() => {
@@ -1504,6 +1584,7 @@ export const claimOrderInStore = (orderId: string, employeeName: string) => {
     });
     // Move updated order to top of list
     store.orders = [order, ...(store.orders || []).filter((o) => o.id !== orderId)];
+    _touchShiftActivityOnStore(store, order.assignedToCode || employeeName, `Claimed Order ${order.orderCode}`);
     saveCRMStore(store);
     return true;
   }
@@ -1528,6 +1609,10 @@ export const updateOrderStatusInStore = (orderId: string, status: OrderItem["sta
     }
     // Move updated order to top of list
     store.orders = [order, ...(store.orders || []).filter((o) => o.id !== orderId)];
+    const actor = order.assignedToCode || order.claimedBy || order.packedBy || "";
+    if (actor) {
+      _touchShiftActivityOnStore(store, actor, `Order ${order.orderCode} -> ${status}`);
+    }
     saveCRMStore(store);
     return true;
   }
@@ -1577,6 +1662,10 @@ export const dispatchOrderInStore = (
   }
 
   store.orders = [order, ...(store.orders || []).filter((o) => o.id !== orderId)];
+  const dispatchActor = data.driverCode || order.assignedToCode || order.claimedBy || order.packedBy || "";
+  if (dispatchActor) {
+    _touchShiftActivityOnStore(store, dispatchActor, `Dispatched Order ${order.orderCode} (${data.deliveryMode})`);
+  }
   saveCRMStore(store);
   return true;
 };
@@ -1606,6 +1695,10 @@ export const completeOrderDeliveryInStore = (
   order.updatedAt = new Date().toISOString();
 
   store.orders = [order, ...(store.orders || []).filter((o) => o.id !== orderId)];
+  const delivActor = order.assignedDriverCode || order.assignedToCode || order.claimedBy || order.packedBy || "";
+  if (delivActor) {
+    _touchShiftActivityOnStore(store, delivActor, `Delivered Order ${order.orderCode}`);
+  }
   saveCRMStore(store);
   return true;
 };
@@ -1710,6 +1803,7 @@ export const submitTaskEvidenceInStore = (
     task.status = "Submitted";
     task.evidenceNote = evidenceNote;
     task.evidenceFile = evidenceFile;
+    _touchShiftActivityOnStore(store, task.assigneeCode || task.assignee || "", `Submitted Task: ${task.title}`);
     saveCRMStore(store);
     return true;
   }
@@ -1743,6 +1837,7 @@ export const updateTaskStatusInStore = (taskId: string, status: TaskItem["status
   const task = store.tasks.find((t) => t.id === taskId);
   if (task) {
     task.status = status;
+    _touchShiftActivityOnStore(store, task.assigneeCode || task.assignee || "", `Task ${task.title} -> ${status}`);
     saveCRMStore(store);
     return true;
   }
@@ -1985,10 +2080,11 @@ export interface EmployeeLiveStatus {
   totalBreakSeconds: number;
   ongoingBreakSeconds: number;
   excessBreakMinutes: number;
-  latitude: number;
-  longitude: number;
-  distanceM: number;
+  latitude?: number;
+  longitude?: number;
+  distanceM?: number;
   accuracyM?: number;
+  lastLocationCapturedAt?: string;
   lastActivityDescription?: string;
   classification: "FULL_DAY" | "HALF_DAY" | "PARTIAL_DAY" | "ABSENT";
 }
@@ -2085,9 +2181,50 @@ export const getEmployeeLiveStatus = (
     ? "HALF_DAY"
     : "PARTIAL_DAY";
 
-  const latitude = shift?.latitude || shopLat;
-  const longitude = shift?.longitude || shopLng;
-  const distanceM = shift?.distanceM != null ? Math.round(shift.distanceM) : existingAtt?.distanceM != null ? Math.round(existingAtt.distanceM) : 10;
+  const upperCode = (employeeCode || "").trim().toUpperCase();
+  const locResp = store.locationResponses?.[upperCode] || store.locationResponses?.[employeeCode];
+  const sessionLoc = store.activeSessions?.[upperCode]?.lastLocation || store.activeSessions?.[employeeCode]?.lastLocation;
+
+  const shiftHasRealCoords = typeof shift?.latitude === "number" && typeof shift?.longitude === "number";
+  const shiftLocTs = shift?.lastActivityTimestamp || shift?.checkInTimestamp || 0;
+  const respTs = locResp?.respondedTimestamp || 0;
+
+  let latitude: number | undefined;
+  let longitude: number | undefined;
+  let accuracyM: number | undefined = shift?.accuracyM;
+  let lastLocationCapturedAt: string | undefined;
+
+  if (locResp && typeof locResp.lat === "number" && typeof locResp.lng === "number" && (!shiftHasRealCoords || respTs >= shiftLocTs)) {
+    latitude = locResp.lat;
+    longitude = locResp.lng;
+    if (locResp.accuracy != null) accuracyM = locResp.accuracy;
+    lastLocationCapturedAt = locResp.capturedAt;
+  } else if (shiftHasRealCoords) {
+    latitude = shift!.latitude;
+    longitude = shift!.longitude;
+    lastLocationCapturedAt = shift?.checkInTime;
+  } else if (sessionLoc && typeof sessionLoc.lat === "number" && typeof sessionLoc.lng === "number") {
+    latitude = sessionLoc.lat;
+    longitude = sessionLoc.lng;
+    if (sessionLoc.accuracy != null) accuracyM = sessionLoc.accuracy;
+    lastLocationCapturedAt = sessionLoc.capturedAt;
+  }
+
+  let distanceM: number | undefined =
+    shift?.distanceM != null
+      ? Math.round(shift.distanceM)
+      : existingAtt?.distanceM != null
+      ? Math.round(existingAtt.distanceM)
+      : undefined;
+
+  if (latitude != null && longitude != null && shopLat && shopLng) {
+    const p1 = (latitude * Math.PI) / 180;
+    const p2 = (shopLat * Math.PI) / 180;
+    const dp = ((shopLat - latitude) * Math.PI) / 180;
+    const dl = ((shopLng - longitude) * Math.PI) / 180;
+    const a = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+    distanceM = Math.round(6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a))));
+  }
 
   return {
     isOnDuty,
@@ -2105,8 +2242,9 @@ export const getEmployeeLiveStatus = (
     latitude,
     longitude,
     distanceM,
-    accuracyM: shift?.accuracyM,
-    lastActivityDescription: shift?.lastActivityDescription || (isOnDuty ? "Active Duty GPS" : undefined),
+    accuracyM,
+    lastLocationCapturedAt,
+    lastActivityDescription: shift?.lastActivityDescription || (isOnDuty ? "Active Duty" : undefined),
     classification,
   };
 };

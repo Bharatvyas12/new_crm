@@ -1,6 +1,8 @@
 "use client";
 
 import React, { createContext, useContext, useState, ReactNode, useEffect } from "react";
+import { clearActiveSessionInStore } from "@/lib/store";
+import { releaseSessionLock } from "@/lib/syncEngine";
 
 export type User = {
   id: string;
@@ -18,7 +20,7 @@ type AuthContextType = {
   user: User | null;
   isLoading: boolean;
   login: (user: User) => void;
-  logout: () => void;
+  logout: () => Promise<void>;
 };
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -47,10 +49,34 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const logout = () => {
+  const logout = async () => {
+    let activeUser = user;
+    if (!activeUser && typeof window !== "undefined") {
+      try {
+        const raw = localStorage.getItem("wcrm_user");
+        if (raw) activeUser = JSON.parse(raw) as User;
+      } catch {
+        activeUser = null;
+      }
+    }
+
+    const sessionId =
+      activeUser?.sessionId ||
+      (typeof window !== "undefined" ? localStorage.getItem("wcrm_session_id") : null) ||
+      undefined;
+    const empCode = (activeUser?.employee_id || activeUser?.id || "").trim().toUpperCase();
+
+    if (typeof window !== "undefined") {
+      localStorage.removeItem("wcrm_lock_verified");
+      localStorage.removeItem("wcrm_user");
+      localStorage.removeItem("wcrm_session_id");
+    }
     setUser(null);
-    localStorage.removeItem("wcrm_user");
-    localStorage.removeItem("wcrm_session_id");
+
+    if (activeUser && activeUser.role !== "ADMIN" && empCode && !empCode.startsWith("ADMIN")) {
+      clearActiveSessionInStore(empCode);
+      await releaseSessionLock({ employeeCode: empCode, sessionId });
+    }
   };
 
   return (
