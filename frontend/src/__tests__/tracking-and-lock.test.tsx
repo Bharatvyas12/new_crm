@@ -10,7 +10,9 @@ import {
   getEmployeeLiveStatus,
   STORAGE_KEY,
 } from "@/lib/store";
+import { getOrCreateDeviceId } from "@/lib/syncEngine";
 import LoginPage from "@/app/page";
+import AdminLayout from "@/app/admin/layout";
 import { LanguageProvider } from "@/lib/i18n";
 
 const mockLogin = vi.fn();
@@ -170,5 +172,99 @@ describe("On-Demand Tracking & Single-Device Login Lock", () => {
     });
     expect(mockLogin).not.toHaveBeenCalled();
     expect(mockPush).not.toHaveBeenCalled();
+  });
+
+  it("sends a persistent deviceId across LoginPage calls and unlocks Admin portal with syncLogin token", async () => {
+    const devId1 = getOrCreateDeviceId();
+    const devId2 = getOrCreateDeviceId();
+    expect(devId1).toBeTruthy();
+    expect(devId1).toBe(devId2);
+
+    mockSyncLogin.mockResolvedValueOnce({
+      ok: true,
+      role: "EMPLOYEE",
+      sessionId: "sess-abc-1",
+      syncToken: "tok-abc-1",
+      user: {
+        id: "2",
+        email: "bharat1@crm.com",
+        full_name: "Bharat vyas",
+        name: "Bharat vyas",
+        role: "EMPLOYEE",
+        employee_id: "E001",
+        sessionId: "sess-abc-1",
+      },
+    });
+
+    const { unmount } = render(
+      <LanguageProvider>
+        <LoginPage />
+      </LanguageProvider>
+    );
+
+    fireEvent.change(screen.getByPlaceholderText(/e\.g\. E001/i), {
+      target: { value: "E001" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("••••••••"), {
+      target: { value: "Emp@2026" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Sign In/i }));
+
+    await waitFor(() => {
+      expect(mockSyncLogin).toHaveBeenCalledWith(
+        expect.objectContaining({
+          identifier: "E001",
+          deviceId: devId1,
+        })
+      );
+    });
+    unmount();
+
+    // Admin Security Gate (/admin) must call syncLogin so syncToken is issued for Track & Unlock
+    mockSyncLogin.mockResolvedValueOnce({
+      ok: true,
+      role: "ADMIN",
+      syncToken: "admin-tok-1",
+      user: {
+        id: "1",
+        email: "admin@crm.com",
+        full_name: "System Administrator",
+        name: "System Administrator",
+        role: "ADMIN",
+        employee_id: "ADMIN001",
+        is_superuser: true,
+      },
+    });
+
+    sessionStorage.clear();
+    render(
+      <LanguageProvider>
+        <AdminLayout>
+          <div>Admin Child</div>
+        </AdminLayout>
+      </LanguageProvider>
+    );
+
+    fireEvent.change(screen.getByPlaceholderText("admin@crm.com"), {
+      target: { value: "admin@crm.com" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("••••••••"), {
+      target: { value: "admin123" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Authenticate & Open Admin/i }));
+
+    await waitFor(() => {
+      expect(mockSyncLogin).toHaveBeenCalledWith(
+        expect.objectContaining({
+          identifier: "admin@crm.com",
+          deviceName: "Admin Portal",
+        })
+      );
+      expect(mockLogin).toHaveBeenCalledWith(
+        expect.objectContaining({
+          role: "ADMIN",
+        })
+      );
+    });
   });
 });

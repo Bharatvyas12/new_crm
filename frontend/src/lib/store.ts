@@ -7,6 +7,7 @@ export const registerActiveSessionInStore = (data: {
   employeeCode: string;
   employeeName: string;
   deviceName?: string;
+  deviceId?: string;
   sessionId?: string;
 }): ActiveSessionItem => {
   const store = getCRMStore();
@@ -19,6 +20,7 @@ export const registerActiveSessionInStore = (data: {
     employeeCode: canonicalCode || data.employeeCode,
     employeeName: data.employeeName,
     deviceName: data.deviceName || "Mobile Phone",
+    deviceId: data.deviceId,
     loginTimestamp: Date.now(),
     lastPingTimestamp: Date.now(),
     loggedInAt: new Date().toISOString(),
@@ -345,6 +347,7 @@ export interface ActiveSessionItem {
   employeeCode: string;
   employeeName: string;
   deviceName?: string;
+  deviceId?: string;
   loginTimestamp: number;
   lastPingTimestamp: number;
   loggedInAt?: string;

@@ -180,3 +180,71 @@ async def test_on_demand_location_flow_and_no_shop_fallback(isolated_sync_store)
     assert final_status["liveLocation"]["lat"] == pytest.approx(26.9005)
     assert final_status["liveLocation"]["accuracy"] == pytest.approx(14.2)
     assert final_status["liveLocation"]["distanceM"] > 0
+
+
+@pytest.mark.asyncio
+async def test_same_device_id_reattaches_without_self_lockout_while_device_2_blocked(isolated_sync_store):
+    # 1. Phone A logs in via /sync/login with persistent deviceId
+    first_login = await sync.sync_login(
+        sync.SyncLoginPayload(
+            identifier="E001",
+            password="Emp@2026",
+            deviceName="Mobile Phone",
+            deviceId="dev-phone-alpha",
+        )
+    )
+    assert first_login["status"] == "ok"
+    first_sid = first_login["sessionId"]
+    assert isolated_sync_store["activeSessions"]["E001"]["deviceId"] == "dev-phone-alpha"
+
+    # 2. Same physical Phone A logs in again without prior logout (e.g. token cleared / reopened "/") -> seamless re-attach
+    relogin_same_device = await sync.sync_login(
+        sync.SyncLoginPayload(
+            identifier="E001",
+            password="Emp@2026",
+            deviceName="Mobile Phone",
+            deviceId="dev-phone-alpha",
+        )
+    )
+    assert relogin_same_device["status"] == "ok"
+    assert relogin_same_device["sessionId"] != first_sid
+    assert isolated_sync_store["activeSessions"]["E001"]["deviceId"] == "dev-phone-alpha"
+
+    # 3. Different Phone B (different or missing deviceId) is STILL strictly blocked with 409 DEVICE_LOCKED
+    for other_device_id in ("dev-phone-beta", None):
+        with pytest.raises(HTTPException) as exc_info:
+            await sync.sync_login(
+                sync.SyncLoginPayload(
+                    identifier="E001",
+                    password="Emp@2026",
+                    deviceName="Mobile Phone",
+                    deviceId=other_device_id,
+                )
+            )
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.detail["code"] == "DEVICE_LOCKED"
+
+    # 4. Same deviceId also re-attaches cleanly on /session/claim while other deviceId is blocked
+    claim_same = await sync._claim_device_session_impl(
+        sync.SessionClaimPayload(
+            employeeCode="E001",
+            sessionId="sess-renewed-by-alpha",
+            deviceName="Mobile Phone",
+            deviceId="dev-phone-alpha",
+            role="EMPLOYEE",
+        )
+    )
+    assert claim_same["status"] == "ok"
+    assert claim_same["session"]["sessionId"] == "sess-renewed-by-alpha"
+
+    with pytest.raises(HTTPException) as claim_exc:
+        await sync._claim_device_session_impl(
+            sync.SessionClaimPayload(
+                employeeCode="E001",
+                sessionId="sess-beta",
+                deviceName="Other Phone",
+                deviceId="dev-phone-beta",
+                role="EMPLOYEE",
+            )
+        )
+    assert claim_exc.value.status_code == 409

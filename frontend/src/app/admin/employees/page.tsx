@@ -154,9 +154,9 @@ export default function EmployeesPage() {
       if (!dispatch.ok) {
         setTrackPingLoading(false);
         setTrackError(dispatch.error || "Failed to send location ping.");
-      } else {
-        setTrackPushQueued(dispatch.pushQueued || 0);
+        return;
       }
+      setTrackPushQueued(dispatch.pushQueued || 0);
 
       const pollStatus = async () => {
         if (cancelled) return;
@@ -209,8 +209,17 @@ export default function EmployeesPage() {
       return;
     }
     setUnlockingCode(code);
+    const ok = await releaseSessionLock({ employeeCode: code, force: true });
+    if (!ok) {
+      setUnlockingCode(null);
+      showToast(
+        lang === "hi"
+          ? "⚠️ अनलॉक विफल: कृपया एडमिन पैनल लॉग आउट करके पुनः लॉगिन करें।"
+          : "⚠️ Unlock failed: Admin authentication token missing or expired. Please re-login."
+      );
+      return;
+    }
     clearActiveSessionInStore(code);
-    await releaseSessionLock({ employeeCode: code, force: true });
     setStoreData(getCRMStore());
     setUnlockingCode(null);
     showToast(
@@ -639,7 +648,11 @@ export default function EmployeesPage() {
                         <span>{lang === "hi" ? "लोकेशन" : "Track"}</span>
                       </button>
 
-                      {storeData?.activeSessions?.[(emp.code || "").trim().toUpperCase()] && (
+                      {Object.entries(storeData?.activeSessions || {}).some(
+                        ([k, s]) =>
+                          Boolean(s?.sessionId) &&
+                          k.trim().toUpperCase() === (emp.code || "").trim().toUpperCase()
+                      ) && (
                         <button
                           type="button"
                           disabled={unlockingCode === (emp.code || "").trim().toUpperCase()}
@@ -647,11 +660,11 @@ export default function EmployeesPage() {
                             e.stopPropagation();
                             void handleForceUnlockDevice(emp);
                           }}
-                          className="px-2 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold transition-all flex items-center gap-1 cursor-pointer shadow-2xs shrink-0"
+                          className="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold transition-all flex items-center gap-1 cursor-pointer shadow-2xs shrink-0"
                           title={lang === "hi" ? "डिवाइस लॉक हटाएं / फ़ोर्स लॉगआउट" : "Force Logout / Unlock Device"}
                         >
                           <Unlock size={13} />
-                          <span className="hidden xl:inline">{lang === "hi" ? "अनलॉक" : "Unlock"}</span>
+                          <span className="sm:inline">{lang === "hi" ? "अनलॉक" : "Unlock"}</span>
                         </button>
                       )}
 

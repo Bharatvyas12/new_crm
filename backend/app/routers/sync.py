@@ -1489,6 +1489,7 @@ class SyncLoginPayload(BaseModel):
     identifier: str
     password: str
     deviceName: Optional[str] = "Mobile Phone"
+    deviceId: Optional[str] = None
 
 
 @router.post("/login")
@@ -1588,7 +1589,11 @@ async def sync_login(payload: SyncLoginPayload):
         emp_code = emp_record["code"]
         active_sessions = _store_cache.setdefault("activeSessions", {})
         _, existing = _find_case_insensitive_dict_item(active_sessions, emp_code)
-        if isinstance(existing, dict) and existing.get("sessionId"):
+        req_device_id = (payload.deviceId or "").strip()
+        existing_device_id = str(existing.get("deviceId") or "").strip() if isinstance(existing, dict) else ""
+        same_device = bool(req_device_id and existing_device_id and req_device_id == existing_device_id)
+
+        if isinstance(existing, dict) and existing.get("sessionId") and not same_device:
             device_label = existing.get("deviceName") or "another device"
             logged_at = existing.get("loggedInAt") or ""
             raise HTTPException(
@@ -1605,14 +1610,18 @@ async def sync_login(payload: SyncLoginPayload):
         session_id = f"sess_{int(time.time() * 1000)}_{os.urandom(4).hex()}"
         now_ms = int(time.time() * 1000)
         now_iso = datetime.now(timezone.utc).isoformat()
+        for key in [k for k in list(active_sessions.keys()) if str(k).strip().upper() == emp_code and k != emp_code]:
+            active_sessions.pop(key, None)
+
         session_obj = {
             "sessionId": session_id,
             "employeeCode": emp_code,
             "employeeName": emp_record["name"],
             "deviceName": (payload.deviceName or "Mobile Phone").strip(),
-            "loginTimestamp": now_ms,
+            "deviceId": req_device_id or existing_device_id,
+            "loginTimestamp": existing.get("loginTimestamp", now_ms) if (same_device and isinstance(existing, dict)) else now_ms,
             "lastPingTimestamp": now_ms,
-            "loggedInAt": now_iso,
+            "loggedInAt": existing.get("loggedInAt", now_iso) if (same_device and isinstance(existing, dict)) else now_iso,
             "lastSeenAt": now_iso,
         }
         active_sessions[emp_code] = session_obj
@@ -2122,6 +2131,7 @@ class SessionClaimPayload(BaseModel):
     sessionId: str
     employeeName: Optional[str] = None
     deviceName: Optional[str] = "Mobile Phone"
+    deviceId: Optional[str] = None
     role: Optional[str] = "EMPLOYEE"
 
 
@@ -2170,8 +2180,11 @@ async def _claim_device_session_impl(payload: SessionClaimPayload):
         await _ensure_store_loaded()
         active_sessions = _store_cache.setdefault("activeSessions", {})
         _, existing = _find_case_insensitive_dict_item(active_sessions, emp_code)
+        req_device_id = (payload.deviceId or "").strip()
+        existing_device_id = str(existing.get("deviceId") or "").strip() if isinstance(existing, dict) else ""
+        same_device = bool(req_device_id and existing_device_id and req_device_id == existing_device_id)
 
-        if isinstance(existing, dict) and existing.get("sessionId") and existing.get("sessionId") != payload.sessionId:
+        if isinstance(existing, dict) and existing.get("sessionId") and existing.get("sessionId") != payload.sessionId and not same_device:
             device_label = existing.get("deviceName") or "another device"
             logged_at = existing.get("loggedInAt") or ""
             raise HTTPException(
@@ -2195,6 +2208,7 @@ async def _claim_device_session_impl(payload: SessionClaimPayload):
             "employeeCode": emp_code,
             "employeeName": (payload.employeeName or emp_code).strip(),
             "deviceName": (payload.deviceName or "Mobile Phone").strip(),
+            "deviceId": req_device_id or existing_device_id,
             "loginTimestamp": existing.get("loginTimestamp", now_ms) if isinstance(existing, dict) else now_ms,
             "lastPingTimestamp": now_ms,
             "loggedInAt": existing.get("loggedInAt", now_iso) if isinstance(existing, dict) else now_iso,

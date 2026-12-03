@@ -36,6 +36,7 @@ import { useLanguage } from "@/lib/i18n";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { NotificationCenter } from "@/components/NotificationCenter";
 import { getCRMStore } from "@/lib/store";
+import { initCloudSync, pullStoreFromCloud, syncLogin, getSyncToken } from "@/lib/syncEngine";
 
 interface NavGroup {
   groupKey: string;
@@ -133,18 +134,22 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 
   React.useEffect(() => {
     if (typeof window !== "undefined") {
-      const unlocked = sessionStorage.getItem("wcrm_admin_unlocked") === "true";
-      setIsAdminUnlocked(unlocked);
-      import("@/lib/syncEngine").then((mod) => {
-        mod.initCloudSync();
+      void Promise.resolve().then(() => {
+        let unlocked = sessionStorage.getItem("wcrm_admin_unlocked") === "true";
+        if (unlocked && !getSyncToken()) {
+          sessionStorage.removeItem("wcrm_admin_unlocked");
+          unlocked = false;
+        }
+        setIsAdminUnlocked(unlocked);
+        initCloudSync();
         if (unlocked) {
-          mod.pullStoreFromCloud(true);
+          void pullStoreFromCloud(true);
         }
       });
     }
   }, []);
 
-  const handleAdminLogin = (e: React.FormEvent) => {
+  const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSubmitting(true);
     setAuthError(null);
@@ -152,12 +157,45 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     const emailTrim = adminEmail.trim().toLowerCase();
     const passTrim = adminPassword.trim();
 
-    // Check against store admin or default credentials
+    try {
+      const syncRes = await syncLogin({
+        identifier: emailTrim,
+        password: passTrim,
+        deviceName: "Admin Portal",
+      });
+
+      if (syncRes.ok && syncRes.role === "ADMIN" && syncRes.user) {
+        sessionStorage.setItem("wcrm_admin_unlocked", "true");
+        setIsAdminUnlocked(true);
+        void pullStoreFromCloud(true);
+        login(syncRes.user);
+        setIsSubmitting(false);
+        return;
+      }
+
+      if (!syncRes.networkError) {
+        setIsSubmitting(false);
+        setAuthError(
+          syncRes.role === "EMPLOYEE"
+            ? lang === "hi"
+              ? "केवल एडमिन अकाउंट ही यहाँ लॉगिन कर सकते हैं।"
+              : "Only Administrator accounts can access the Admin portal."
+            : lang === "hi"
+            ? "अमान्य एडमिन ईमेल या पासवर्ड। डिफ़ॉल्ट: admin@crm.com / admin123"
+            : syncRes.message || "Invalid admin email or password. Default is admin@crm.com / admin123"
+        );
+        return;
+      }
+    } catch {
+      // Fallback to local store check only if server is unreachable
+    }
+
+    // Offline fallback against store admin or default credentials
     const store = getCRMStore();
     const adminEmp = (store.employees || []).find(
-      (e) => e && (
-        ((e.email || "").toLowerCase() === emailTrim || (e.code || "").toLowerCase() === emailTrim) &&
-        (e.initialPassword === passTrim || passTrim === "admin123")
+      (emp) => emp && (
+        ((emp.email || "").toLowerCase() === emailTrim || (emp.code || "").toLowerCase() === emailTrim) &&
+        (emp.initialPassword === passTrim || passTrim === "admin123")
       )
     );
 

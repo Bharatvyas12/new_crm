@@ -7,13 +7,19 @@ import { useAuth } from "@/lib/hooks/use-auth";
 import { useLanguage } from "@/lib/i18n";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { registerActiveSessionInStore } from "@/lib/store";
-import { getApiBaseUrl, syncLogin, pullStoreFromCloud } from "@/lib/syncEngine";
+import {
+  getApiBaseUrl,
+  syncLogin,
+  pullStoreFromCloud,
+  getSyncToken,
+  getOrCreateDeviceId,
+} from "@/lib/syncEngine";
 import { unlockAudio } from "@/lib/phoneNotifications";
 import { ArrowRight, ShieldCheck, AlertTriangle, RefreshCw } from "lucide-react";
 
 export default function LoginPage() {
   const router = useRouter();
-  const { login } = useAuth();
+  const { user, isLoading, login } = useAuth();
   const { lang } = useLanguage();
 
   const [identifier, setIdentifier] = useState("");
@@ -34,8 +40,21 @@ export default function LoginPage() {
   };
 
   useEffect(() => {
-    void wakeCloudGateway();
+    void Promise.resolve().then(() => wakeCloudGateway());
   }, []);
+
+  // Auto-resume active portal if already logged in with a valid syncToken
+  useEffect(() => {
+    if (isLoading || !user || typeof window === "undefined") return;
+    if (!getSyncToken()) return;
+    if (user.role === "ADMIN") {
+      if (sessionStorage.getItem("wcrm_admin_unlocked") === "true") {
+        router.replace("/admin");
+      }
+    } else {
+      router.replace("/app");
+    }
+  }, [isLoading, user, router]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -49,11 +68,13 @@ export default function LoginPage() {
           ? "Mobile Phone"
           : "Browser"
         : "Device";
+    const deviceId = getOrCreateDeviceId();
 
     const res = await syncLogin({
       identifier: identifier.trim(),
       password: password.trim(),
       deviceName,
+      deviceId,
     });
 
     if (!res.ok || !res.user) {
@@ -106,6 +127,7 @@ export default function LoginPage() {
       employeeCode: res.user.employee_id,
       employeeName: res.user.name,
       deviceName,
+      deviceId,
       sessionId: res.sessionId,
     });
     login(res.user);

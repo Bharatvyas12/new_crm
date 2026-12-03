@@ -7,12 +7,29 @@ import { sendSystemPhoneNotification, playNotificationTune } from "./phoneNotifi
 const VERSION_KEY = "wcrm_store_version_v5";
 const UPDATED_AT_KEY = "wcrm_store_updated_at_v5";
 const SYNC_TOKEN_KEY = "wcrm_sync_token";
+const DEVICE_ID_KEY = "wcrm_device_id";
 let isSyncing = false;
 let hasCompletedCloudPull = false;
 let lastPushSucceeded = true;
 
 export const hasCloudSyncedThisSession = (): boolean => hasCompletedCloudPull;
 export const isSyncOfflineOrPending = (): boolean => !isCloudOnline || !lastPushSucceeded;
+
+export const getOrCreateDeviceId = (): string => {
+  if (typeof window === "undefined") return "";
+  try {
+    const existing = localStorage.getItem(DEVICE_ID_KEY);
+    if (existing && existing.trim()) return existing.trim();
+    const generated =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? `dev_${crypto.randomUUID()}`
+        : `dev_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    localStorage.setItem(DEVICE_ID_KEY, generated);
+    return generated;
+  } catch {
+    return "";
+  }
+};
 
 export const getSyncToken = (): string | null => {
   if (typeof window === "undefined") return null;
@@ -193,8 +210,10 @@ export const pushStoreToCloud = async (
     clearTimeout(timeout);
 
     if (response.status === 401 && typeof window !== "undefined") {
-      setSyncToken(null);
-      window.dispatchEvent(new Event("wcrm_auth_expired"));
+      if (getSyncToken()) {
+        setSyncToken(null);
+        window.dispatchEvent(new Event("wcrm_auth_expired"));
+      }
       return false;
     }
 
@@ -319,8 +338,12 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
     clearTimeout(timeout);
 
     if (response.status === 401) {
-      setSyncToken(null);
-      window.dispatchEvent(new Event("wcrm_auth_expired"));
+      if (getSyncToken()) {
+        setSyncToken(null);
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new Event("wcrm_auth_expired"));
+        }
+      }
       return null;
     }
 
@@ -738,12 +761,17 @@ export const syncLogin = async (params: {
   identifier: string;
   password: string;
   deviceName?: string;
+  deviceId?: string;
 }): Promise<SyncLoginResult> => {
   try {
+    const payload = {
+      ...params,
+      deviceId: params.deviceId || getOrCreateDeviceId(),
+    };
     const res = await fetch(`${getApiBaseUrl()}/sync/login`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...NO_CACHE_HEADERS },
-      body: JSON.stringify(params),
+      body: JSON.stringify(payload),
     });
     const body = await res.json().catch(() => ({}));
     if (res.status === 409) {
@@ -816,13 +844,17 @@ export const claimSessionLock = async (params: {
   employeeName?: string;
   sessionId: string;
   deviceName?: string;
+  deviceId?: string;
   role?: string;
 }): Promise<ClaimSessionResponse> => {
   try {
     const res = await fetch(`${getApiBaseUrl()}/sync/session/claim`, {
       method: "POST",
       headers: getSyncHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify(params),
+      body: JSON.stringify({
+        ...params,
+        deviceId: params.deviceId || getOrCreateDeviceId(),
+      }),
     });
     const body = await res.json().catch(() => ({}));
     if (res.status === 409) {
@@ -883,6 +915,12 @@ export const requestEmployeeLocationPing = async (
       body: JSON.stringify({ employeeCode, requestedBy }),
     });
     const body = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      return {
+        ok: false,
+        error: "Admin session token missing or expired. Please sign out and sign in to Admin Portal again.",
+      };
+    }
     if (!res.ok) {
       return { ok: false, error: body?.detail || "Failed to dispatch location request." };
     }
