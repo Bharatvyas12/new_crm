@@ -3,7 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.schemas.leave import LeaveApplyRequest, LeaveReviewRequest
 from app.services.leave_service import LeaveService
-from app.dependencies import require
+from app.dependencies import require, require_employee_id
 from app.models.user import User
 import uuid
 
@@ -25,9 +25,22 @@ async def apply_leave(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("leave.apply.self")),
 ):
+    emp_id = require_employee_id(user)
     service = LeaveService(db)
-    request = await service.apply_leave(user.employee.id, data)
+    request = await service.apply_leave(emp_id, data)
     return {"message": "Leave request submitted", "id": str(request.id)}
+
+
+@router.post("/{request_id}/cancel")
+async def cancel_leave(
+    request_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require("leave.apply.self")),
+):
+    emp_id = require_employee_id(user)
+    service = LeaveService(db)
+    await service.cancel_leave(request_id, emp_id)
+    return {"message": "Leave request cancelled"}
 
 
 @router.get("/")
@@ -50,9 +63,10 @@ async def my_leave_requests(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("leave.read.self")),
 ):
+    emp_id = require_employee_id(user)
     service = LeaveService(db)
     return await service.list_requests(
-        employee_id=user.employee.id if user.employee else None,
+        employee_id=emp_id,
         status=status, skip=skip, limit=limit,
     )
 
@@ -86,5 +100,6 @@ async def my_leave_balances(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("leave.read.self")),
 ):
+    emp_id = require_employee_id(user)
     service = LeaveService(db)
-    return await service.get_balances(user.employee.id, year)
+    return await service.get_balances(emp_id, year)

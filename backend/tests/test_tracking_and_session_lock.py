@@ -32,7 +32,7 @@ def isolated_sync_store(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_single_device_lock_blocks_device_2_and_releases_on_logout(isolated_sync_store):
-    res1 = await sync.claim_device_session(
+    res1 = await sync._claim_device_session_impl(
         sync.SessionClaimPayload(
             employeeCode="e001",
             employeeName="Bharat vyas",
@@ -47,7 +47,7 @@ async def test_single_device_lock_blocks_device_2_and_releases_on_logout(isolate
 
     # Device 2 attempts login with same employee code -> blocked with 409 Conflict
     with pytest.raises(HTTPException) as exc_info:
-        await sync.claim_device_session(
+        await sync._claim_device_session_impl(
             sync.SessionClaimPayload(
                 employeeCode=" E001 ",
                 employeeName="Bharat vyas",
@@ -61,14 +61,14 @@ async def test_single_device_lock_blocks_device_2_and_releases_on_logout(isolate
     assert exc_info.value.detail["deviceName"] == "Samsung M34"
 
     # Device 1 signs out -> session released
-    rel = await sync.release_device_session(
+    rel = await sync._release_device_session_impl(
         sync.SessionReleasePayload(employeeCode="e001", sessionId="sess-device-1")
     )
     assert rel["released"] is True
     assert "E001" not in isolated_sync_store["activeSessions"]
 
     # Device 2 can now claim cleanly
-    res2 = await sync.claim_device_session(
+    res2 = await sync._claim_device_session_impl(
         sync.SessionClaimPayload(
             employeeCode="E001",
             employeeName="Bharat vyas",
@@ -83,7 +83,7 @@ async def test_single_device_lock_blocks_device_2_and_releases_on_logout(isolate
 
 @pytest.mark.asyncio
 async def test_admin_exempt_from_single_device_lock(isolated_sync_store):
-    a1 = await sync.claim_device_session(
+    a1 = await sync._claim_device_session_impl(
         sync.SessionClaimPayload(
             employeeCode="ADMIN001",
             sessionId="admin-pc",
@@ -91,7 +91,7 @@ async def test_admin_exempt_from_single_device_lock(isolated_sync_store):
             role="ADMIN",
         )
     )
-    a2 = await sync.claim_device_session(
+    a2 = await sync._claim_device_session_impl(
         sync.SessionClaimPayload(
             employeeCode="ADMIN001",
             sessionId="admin-phone",
@@ -106,7 +106,7 @@ async def test_admin_exempt_from_single_device_lock(isolated_sync_store):
 
 @pytest.mark.asyncio
 async def test_force_unlock_clears_session_and_writes_audit(isolated_sync_store):
-    await sync.claim_device_session(
+    await sync._claim_device_session_impl(
         sync.SessionClaimPayload(
             employeeCode="E002",
             sessionId="sess-locked",
@@ -117,13 +117,13 @@ async def test_force_unlock_clears_session_and_writes_audit(isolated_sync_store)
 
     # Mismatched non-force release is forbidden
     with pytest.raises(HTTPException) as exc:
-        await sync.release_device_session(
+        await sync._release_device_session_impl(
             sync.SessionReleasePayload(employeeCode="E002", sessionId="wrong-sess", force=False)
         )
     assert exc.value.status_code == 403
 
     # Admin force unlock succeeds and logs audit event
-    rel = await sync.release_device_session(
+    rel = await sync._release_device_session_impl(
         sync.SessionReleasePayload(employeeCode="e002", force=True)
     )
     assert rel["released"] is True
@@ -134,7 +134,7 @@ async def test_force_unlock_clears_session_and_writes_audit(isolated_sync_store)
 @pytest.mark.asyncio
 async def test_on_demand_location_flow_and_no_shop_fallback(isolated_sync_store):
     # Initially no GPS exists: must NEVER fall back to shop coords in settings
-    initial_status = await sync.get_employee_location_status("E002")
+    initial_status = await sync._get_employee_location_status_impl("E002")
     assert initial_status["status"] == "IDLE"
     assert initial_status["liveLocation"] is None
     assert initial_status["lastKnownLocation"] is None
@@ -147,7 +147,7 @@ async def test_on_demand_location_flow_and_no_shop_fallback(isolated_sync_store)
     sync._store_cache["_push_subscriptions"] = sync._push_subscriptions
 
     bg = BackgroundTasks()
-    req_res = await sync.request_on_demand_location(
+    req_res = await sync._request_on_demand_location_impl(
         sync.LocationRequestPayload(employeeCode="e002", requestedBy="Admin"),
         bg,
     )
@@ -157,13 +157,13 @@ async def test_on_demand_location_flow_and_no_shop_fallback(isolated_sync_store)
 
     # Out-of-bounds coordinates are rejected
     with pytest.raises(HTTPException) as bad_lat:
-        await sync.respond_on_demand_location(
+        await sync._respond_on_demand_location_impl(
             sync.LocationRespondPayload(employeeCode="E002", requestId=req_id, lat=200.0, lng=74.7)
         )
     assert bad_lat.value.status_code == 422
 
     # Valid device response fulfills the pending request
-    resp_res = await sync.respond_on_demand_location(
+    resp_res = await sync._respond_on_demand_location_impl(
         sync.LocationRespondPayload(
             employeeCode="E002",
             requestId=req_id,
@@ -174,7 +174,7 @@ async def test_on_demand_location_flow_and_no_shop_fallback(isolated_sync_store)
     )
     assert resp_res["status"] == "ok"
 
-    final_status = await sync.get_employee_location_status("E002")
+    final_status = await sync._get_employee_location_status_impl("E002")
     assert final_status["status"] == "COMPLETED"
     assert final_status["liveLocation"] is not None
     assert final_status["liveLocation"]["lat"] == pytest.approx(26.9005)

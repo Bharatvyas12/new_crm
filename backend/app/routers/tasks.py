@@ -3,7 +3,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.schemas.task import TaskCreate, TaskUpdate, TaskSubmitRequest, TaskReviewRequest, TaskResponse
 from app.services.task_service import TaskService
-from app.dependencies import require
+from app.dependencies import require, require_employee_id, user_has_permission, get_current_user
+from app.exceptions import ForbiddenError
 from app.models.user import User
 import uuid
 
@@ -58,9 +59,16 @@ async def create_task(
 async def get_task(
     task_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(require("tasks.read.all")),
+    user: User = Depends(get_current_user),
 ):
+    can_read_all = await user_has_permission(db, user, "tasks.read.all")
+    can_read_self = can_read_all or await user_has_permission(db, user, "tasks.read.self")
+    if not can_read_self:
+        raise ForbiddenError("Missing permission: tasks.read.self")
     service = TaskService(db)
+    if not can_read_all:
+        emp_id = require_employee_id(user)
+        return await service.get_task_detail(task_id, restrict_employee_id=emp_id)
     return await service.get_task_detail(task_id)
 
 
@@ -93,8 +101,9 @@ async def submit_task(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("tasks.submit.self")),
 ):
+    emp_id = require_employee_id(user)
     service = TaskService(db)
-    submission = await service.submit_task(task_id, user.employee.id, data)
+    submission = await service.submit_task(task_id, emp_id, data)
     return {"message": "Task submitted", "submission_id": str(submission.id)}
 
 

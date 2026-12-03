@@ -70,8 +70,24 @@ class TaskService:
             raise ForbiddenError("You are not assigned to this task")
 
         task = await self._get_task(task_id)
-        if task.status not in [TaskStatus.PUBLISHED.value, TaskStatus.IN_PROGRESS.value]:
+        if task.status not in [TaskStatus.PUBLISHED.value, TaskStatus.IN_PROGRESS.value, TaskStatus.SUBMITTED.value]:
             raise BusinessRuleError("Task is not in a submittable state")
+
+        # Prevent duplicate active submission by the same assignee while letting co-assignees submit
+        existing_sub = await self.db.execute(
+            select(TaskSubmission).where(
+                and_(
+                    TaskSubmission.task_id == task_id,
+                    TaskSubmission.employee_id == employee_id,
+                    TaskSubmission.status.in_(["PENDING", "APPROVED"]),
+                )
+            )
+        )
+        if existing_sub.scalars().first():
+            raise BusinessRuleError("You have already submitted this task")
+
+        if task.requires_evidence and not (data.evidence_url and data.evidence_url.strip()):
+            raise BusinessRuleError("Evidence upload is required for this task")
 
         task.status = TaskStatus.SUBMITTED.value
 
@@ -176,7 +192,9 @@ class TaskService:
             ),
         }
 
-    async def get_task_detail(self, task_id: uuid.UUID) -> dict:
+    async def get_task_detail(
+        self, task_id: uuid.UUID, restrict_employee_id: uuid.UUID | None = None
+    ) -> dict:
         result = await self.db.execute(
             select(Task)
             .where(Task.id == task_id)
@@ -188,6 +206,15 @@ class TaskService:
         task = result.scalars().first()
         if not task:
             raise NotFoundError("Task", str(task_id))
+        if restrict_employee_id is not None:
+            is_assigned = any(str(a.employee_id) == str(restrict_employee_id) for a in task.assignments)
+            if not is_assigned:
+                raise ForbiddenError("You are not assigned to this task")
+        submissions = (
+            [s for s in task.submissions if str(s.employee_id) == str(restrict_employee_id)]
+            if restrict_employee_id is not None
+            else task.submissions
+        )
         return {
             "id": task.id,
             "title": task.title,
@@ -212,7 +239,7 @@ class TaskService:
                     "status": s.status,
                     "created_at": str(s.created_at),
                 }
-                for s in task.submissions
+                for s in submissions
             ],
         }
 

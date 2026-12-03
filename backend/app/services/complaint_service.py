@@ -1,9 +1,9 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
 from sqlalchemy.orm import selectinload
-from app.models.complaint import Complaint, ComplaintCategory, ComplaintComment, ComplaintStatus
+from app.models.complaint import Complaint, ComplaintCategory, ComplaintComment, ComplaintStatus, ComplaintVisibility
 from app.schemas.complaint import ComplaintCreate, ComplaintStatusUpdate, CommentCreate
-from app.exceptions import NotFoundError, BusinessRuleError
+from app.exceptions import NotFoundError, ForbiddenError
 from datetime import datetime, timezone
 import uuid
 
@@ -44,6 +44,47 @@ class ComplaintService:
             raise NotFoundError("Complaint", str(complaint_id))
         return complaint
 
+    async def get_complaint_for_actor(
+        self,
+        complaint_id: uuid.UUID,
+        actor_employee_id: uuid.UUID | None,
+        is_admin: bool = False,
+    ) -> dict:
+        complaint = await self.get_complaint(complaint_id)
+        if not is_admin:
+            is_owner = actor_employee_id is not None and str(complaint.raised_by) == str(actor_employee_id)
+            is_public = complaint.visibility == ComplaintVisibility.PUBLIC.value
+            if not (is_owner or is_public):
+                raise ForbiddenError("You do not have permission to view this complaint")
+
+        visible_comments = [
+            {
+                "id": c.id,
+                "complaint_id": c.complaint_id,
+                "author_id": c.author_id,
+                "content": c.content,
+                "is_internal": c.is_internal,
+                "created_at": c.created_at,
+            }
+            for c in (complaint.comments or [])
+            if is_admin or not c.is_internal
+        ]
+
+        return {
+            "id": complaint.id,
+            "category_id": complaint.category_id,
+            "raised_by": complaint.raised_by,
+            "subject": complaint.subject,
+            "description": complaint.description,
+            "status": complaint.status,
+            "visibility": complaint.visibility,
+            "resolved_at": complaint.resolved_at,
+            "resolution_note": complaint.resolution_note,
+            "created_at": complaint.created_at,
+            "updated_at": complaint.updated_at,
+            "comments": visible_comments,
+        }
+
     async def list_complaints(
         self,
         employee_id: uuid.UUID | None = None,
@@ -57,7 +98,6 @@ class ComplaintService:
 
         filters = []
         if not is_admin and employee_id:
-            # Non-admin can see their own + PUBLIC complaints
             filters.append(
                 (Complaint.raised_by == employee_id) | (Complaint.visibility == "PUBLIC")
             )
@@ -88,16 +128,28 @@ class ComplaintService:
         await self.db.flush()
 
     async def add_comment(
-        self, complaint_id: uuid.UUID, user_id: uuid.UUID, data: CommentCreate
+        self,
+        complaint_id: uuid.UUID,
+        user_id: uuid.UUID,
+        data: CommentCreate,
+        actor_employee_id: uuid.UUID | None = None,
+        is_manager: bool = False,
     ) -> ComplaintComment:
-        # Verify complaint exists
-        await self.get_complaint(complaint_id)
+        complaint = await self.get_complaint(complaint_id)
+
+        if not is_manager:
+            is_owner = actor_employee_id is not None and str(complaint.raised_by) == str(actor_employee_id)
+            is_public = complaint.visibility == ComplaintVisibility.PUBLIC.value
+            if not (is_owner or is_public):
+                raise ForbiddenError("You cannot comment on another employee's private complaint")
+
+        effective_internal = bool(data.is_internal) if is_manager else False
 
         comment = ComplaintComment(
             complaint_id=complaint_id,
             author_id=user_id,
             content=data.content,
-            is_internal=data.is_internal,
+            is_internal=effective_internal,
         )
         self.db.add(comment)
         await self.db.flush()

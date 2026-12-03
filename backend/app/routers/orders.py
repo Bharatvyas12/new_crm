@@ -4,7 +4,7 @@ from app.database import get_db
 from app.schemas.order import OrderCreate, OrderStatusUpdate, OrderResponse, PODRequest
 from app.services.order_service import OrderService
 from app.services.audit_service import AuditService
-from app.dependencies import require
+from app.dependencies import require, require_employee_id, user_has_permission
 from app.models.user import User
 import uuid
 
@@ -41,6 +41,16 @@ async def create_order(
 ):
     service = OrderService(db)
     return await service.create_order(data, user.id)
+
+
+@router.get("/me/claimed")
+async def my_claimed_orders(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require("orders.claim")),
+):
+    emp_id = require_employee_id(user)
+    service = OrderService(db)
+    return await service.get_employee_orders(emp_id)
 
 
 @router.get("/{order_id}", response_model=OrderResponse)
@@ -82,8 +92,9 @@ async def claim_order(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("orders.claim")),
 ):
+    emp_id = require_employee_id(user)
     service = OrderService(db)
-    claim = await service.claim_order(order_id, user.employee.id)
+    claim = await service.claim_order(order_id, emp_id, user_id=user.id)
     await AuditService(db).log(
         actor_user_id=user.id,
         actor_label=user.email,
@@ -104,8 +115,19 @@ async def update_order_status(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("orders.update.status")),
 ):
+    is_manager = await user_has_permission(db, user, "orders.broadcast")
+    actor_emp_id = user.employee.id if user.employee else None
+    if not is_manager and not actor_emp_id:
+        actor_emp_id = require_employee_id(user)
     service = OrderService(db)
-    order = await service.update_order_status(order_id, data.status, user.id, data.notes)
+    order = await service.update_order_status(
+        order_id,
+        data.status,
+        user.id,
+        data.notes,
+        actor_employee_id=actor_emp_id,
+        is_manager=is_manager,
+    )
     return {"message": f"Status updated to {order.status}"}
 
 
@@ -116,15 +138,16 @@ async def deliver_order(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("orders.update.status")),
 ):
+    is_manager = await user_has_permission(db, user, "orders.broadcast")
+    actor_emp_id = user.employee.id if user.employee else None
+    if not is_manager and not actor_emp_id:
+        actor_emp_id = require_employee_id(user)
     service = OrderService(db)
-    order = await service.deliver_order(order_id, data, user.id)
+    order = await service.deliver_order(
+        order_id,
+        data,
+        user.id,
+        actor_employee_id=actor_emp_id,
+        is_manager=is_manager,
+    )
     return {"message": "Order delivered", "delivered_at": str(order.delivered_at)}
-
-
-@router.get("/me/claimed")
-async def my_claimed_orders(
-    db: AsyncSession = Depends(get_db),
-    user: User = Depends(require("orders.claim")),
-):
-    service = OrderService(db)
-    return await service.get_employee_orders(user.employee.id)

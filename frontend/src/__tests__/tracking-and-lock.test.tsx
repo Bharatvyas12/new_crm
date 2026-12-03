@@ -15,7 +15,7 @@ import { LanguageProvider } from "@/lib/i18n";
 
 const mockLogin = vi.fn();
 const mockPush = vi.fn();
-const mockClaimSessionLock = vi.fn();
+const mockSyncLogin = vi.fn();
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: mockPush, replace: vi.fn() }),
@@ -42,7 +42,7 @@ vi.mock("@/lib/syncEngine", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/syncEngine")>();
   return {
     ...actual,
-    claimSessionLock: (...args: unknown[]) => mockClaimSessionLock(...args),
+    syncLogin: (...args: unknown[]) => mockSyncLogin(...args),
     pushStoreToCloud: vi.fn(async () => true),
     pullStoreFromCloud: vi.fn(async () => null),
   };
@@ -140,7 +140,7 @@ describe("On-Demand Tracking & Single-Device Login Lock", () => {
   });
 
   it("blocks Device 2 login on 409 conflict without logging in", async () => {
-    mockClaimSessionLock.mockResolvedValue({
+    mockSyncLogin.mockResolvedValue({
       ok: false,
       conflict: true,
       deviceName: "Samsung M34",
@@ -163,7 +163,7 @@ describe("On-Demand Tracking & Single-Device Login Lock", () => {
     fireEvent.click(screen.getByRole("button", { name: /Sign In/i }));
 
     await waitFor(() => {
-      expect(mockClaimSessionLock).toHaveBeenCalledTimes(1);
+      expect(mockSyncLogin).toHaveBeenCalledTimes(1);
     });
     await waitFor(() => {
       expect(screen.getByText(/Samsung M34/i)).toBeInTheDocument();

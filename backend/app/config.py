@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "dev-secret-change-in-production"
     DATABASE_URL: str = "postgresql+psycopg://postgres:postgres@localhost:5432/wcrm_db"
 
-    CORS_ORIGINS: str = "http://localhost:3000"
+    CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000,https://new-crm-gray-seven.vercel.app"
 
     # Session config
     SESSION_EXPIRE_HOURS: int = 24

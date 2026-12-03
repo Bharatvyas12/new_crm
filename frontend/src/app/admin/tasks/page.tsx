@@ -108,9 +108,14 @@ export default function TasksPage() {
   const handleSendTaskReminder = async (task: TaskItem) => {
     try {
       const { API_BASE_URL } = await import("@/lib/api");
+      const { getSyncToken } = await import("@/lib/syncEngine");
+      const syncToken = getSyncToken();
       await fetch(`${API_BASE_URL}/sync/remind-task`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(syncToken ? { "X-Sync-Token": syncToken } : {}),
+        },
         body: JSON.stringify({
           task_id: task.id,
           title: task.title,

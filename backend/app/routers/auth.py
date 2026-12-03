@@ -1,11 +1,11 @@
 from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
-from app.schemas.auth import LoginRequest, UserResponse
+from app.schemas.auth import LoginRequest, ChangePasswordRequest
 from app.services.auth_service import AuthService
 from app.services.audit_service import AuditService
-from app.dependencies import get_current_user
-from app.models.user import User
+from app.dependencies import get_current_user, get_current_session
+from app.models.user import User, Session
 from app.config import settings
 from app.exceptions import AppError
 
@@ -43,6 +43,7 @@ async def login(
         user_id=user.id,
         ip_address=client_ip,
         user_agent=request.headers.get("user-agent", ""),
+        user=user,
     )
     await audit.log(
         actor_user_id=user.id,
@@ -113,13 +114,43 @@ async def get_me(
     }
 
 
+@router.post("/change-password")
+async def change_password(
+    req: ChangePasswordRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    session: Session = Depends(get_current_session),
+):
+    user = session.user
+    service = AuthService(db)
+    await service.change_password(
+        user=user,
+        current_password=req.current_password,
+        new_password=req.new_password,
+        current_token=session.token,
+    )
+    await AuditService(db).log(
+        actor_user_id=user.id,
+        actor_label=user.email,
+        category="AUTH",
+        action="CHANGE_PASSWORD",
+        entity_type="User",
+        entity_id=str(user.id),
+        ip_address=request.client.host if request.client else "unknown",
+        details=f"User {user.email} updated password.",
+    )
+    return {"message": "Password updated successfully"}
+
+
 @router.post("/logout")
 async def logout(
     request: Request,
     response: Response,
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
+    session: Session = Depends(get_current_session),
 ):
+    user = session.user
+    await AuthService(db).destroy_session(session.token)
     audit = AuditService(db)
     await audit.log(
         actor_user_id=user.id,

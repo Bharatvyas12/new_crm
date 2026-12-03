@@ -2,7 +2,7 @@
 
 import React, { createContext, useContext, useState, ReactNode, useEffect } from "react";
 import { clearActiveSessionInStore } from "@/lib/store";
-import { releaseSessionLock } from "@/lib/syncEngine";
+import { releaseSessionLock, setSyncToken } from "@/lib/syncEngine";
 
 export type User = {
   id: string;
@@ -39,6 +39,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     }
     setIsLoading(false);
+
+    const handleExpired = () => {
+      localStorage.removeItem("wcrm_user");
+      localStorage.removeItem("wcrm_session_id");
+      localStorage.removeItem("wcrm_lock_verified");
+      setUser(null);
+    };
+    window.addEventListener("wcrm_auth_expired", handleExpired);
+    return () => window.removeEventListener("wcrm_auth_expired", handleExpired);
   }, []);
 
   const login = (newUser: User) => {
@@ -73,10 +82,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     setUser(null);
 
+    // Release device lock on server while sync token is still available, then clear token
     if (activeUser && activeUser.role !== "ADMIN" && empCode && !empCode.startsWith("ADMIN")) {
       clearActiveSessionInStore(empCode);
       await releaseSessionLock({ employeeCode: empCode, sessionId });
     }
+    setSyncToken(null);
   };
 
   return (

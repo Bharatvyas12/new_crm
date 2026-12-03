@@ -1,17 +1,23 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
+from app.models.employee import Employee
 from app.models.ledger import LedgerEntry, EmployeeAdvance, AdvanceRepayment, AdvanceStatus, LedgerEntryType
 from app.schemas.ledger import AdvanceRequest, RepaymentCreate
 from app.exceptions import NotFoundError, BusinessRuleError
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 import uuid
+
+
+def _to_money(val: float | int | Decimal) -> Decimal:
+    return Decimal(str(val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 class LedgerService:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def _get_running_balance(self, employee_id: uuid.UUID) -> float:
+    async def _get_running_balance(self, employee_id: uuid.UUID) -> Decimal:
         result = await self.db.execute(
             select(LedgerEntry.running_balance)
             .where(LedgerEntry.employee_id == employee_id)
@@ -19,30 +25,31 @@ class LedgerService:
             .limit(1)
         )
         balance = result.scalar()
-        return float(balance) if balance is not None else 0.0
+        return _to_money(balance) if balance is not None else Decimal("0.00")
 
     async def _create_ledger_entry(
         self,
         employee_id: uuid.UUID,
         entry_type: str,
-        amount: float,
+        amount: float | Decimal,
         description: str,
         created_by: uuid.UUID,
         reference_id: uuid.UUID | None = None,
         reference_type: str | None = None,
     ) -> LedgerEntry:
         running_balance = await self._get_running_balance(employee_id)
+        dec_amount = _to_money(amount)
 
         if entry_type in [LedgerEntryType.ADVANCE_DEBIT.value, LedgerEntryType.DEDUCTION.value]:
-            running_balance -= amount
+            running_balance -= dec_amount
         else:
-            running_balance += amount
+            running_balance += dec_amount
 
         entry = LedgerEntry(
             employee_id=employee_id,
             entry_type=entry_type,
-            amount=amount,
-            running_balance=round(running_balance, 2),
+            amount=float(dec_amount),
+            running_balance=float(_to_money(running_balance)),
             description=description,
             reference_id=reference_id,
             reference_type=reference_type,
@@ -55,19 +62,24 @@ class LedgerService:
     async def request_advance(
         self, employee_id: uuid.UUID, data: AdvanceRequest
     ) -> EmployeeAdvance:
-        MAX_SINGLE_ADVANCE = 50000.0
-        MAX_TOTAL_OUTSTANDING = 100000.0
+        MAX_SINGLE_ADVANCE = Decimal("50000.00")
+        MAX_TOTAL_OUTSTANDING = Decimal("100000.00")
+        dec_amount = _to_money(data.amount)
 
-        if data.amount <= 0:
+        if dec_amount <= Decimal("0.00"):
             raise BusinessRuleError("Advance amount must be greater than zero")
-        if data.amount > MAX_SINGLE_ADVANCE:
+        if dec_amount > MAX_SINGLE_ADVANCE:
             raise BusinessRuleError(
                 f"Requested advance exceeds single advance policy limit of ₹{MAX_SINGLE_ADVANCE:,.0f}"
             )
 
-        # Check existing outstanding advances for over-draw protection
-        existing_res = await self.db.execute(
-            select(func.coalesce(func.sum(EmployeeAdvance.outstanding), 0.0)).where(
+        # Serialize per-employee advance requests using FOR UPDATE on Employee (if present) and active advance rows
+        await self.db.execute(
+            select(Employee.id).where(Employee.id == employee_id).with_for_update()
+        )
+        adv_rows_res = await self.db.execute(
+            select(EmployeeAdvance.outstanding)
+            .where(
                 and_(
                     EmployeeAdvance.employee_id == employee_id,
                     EmployeeAdvance.status.in_([
@@ -77,17 +89,18 @@ class LedgerService:
                     ]),
                 )
             )
+            .with_for_update()
         )
-        current_outstanding = float(existing_res.scalar() or 0.0)
-        if current_outstanding + data.amount > MAX_TOTAL_OUTSTANDING:
+        current_outstanding = sum((_to_money(v or 0) for v in adv_rows_res.scalars().all()), Decimal("0.00"))
+        if current_outstanding + dec_amount > MAX_TOTAL_OUTSTANDING:
             raise BusinessRuleError(
                 f"Total advances would exceed policy limit of ₹{MAX_TOTAL_OUTSTANDING:,.0f} (Current outstanding: ₹{current_outstanding:,.0f})"
             )
 
         advance = EmployeeAdvance(
             employee_id=employee_id,
-            amount=round(data.amount, 2),
-            outstanding=round(data.amount, 2),
+            amount=float(dec_amount),
+            outstanding=float(dec_amount),
             reason=data.reason,
             repayment_mode=data.repayment_mode,
             status=AdvanceStatus.PENDING.value,
@@ -157,28 +170,30 @@ class LedgerService:
             raise NotFoundError("Advance", str(data.advance_id))
         if advance.status != AdvanceStatus.DISBURSED.value:
             raise BusinessRuleError("Advance is not in disbursed state")
-        if data.amount > float(advance.outstanding):
+        dec_repay = _to_money(data.amount)
+        dec_outstanding = _to_money(advance.outstanding)
+        if dec_repay > dec_outstanding:
             raise BusinessRuleError(
                 f"Repayment amount exceeds outstanding: {advance.outstanding}"
             )
 
         repayment = AdvanceRepayment(
             advance_id=data.advance_id,
-            amount=data.amount,
+            amount=float(dec_repay),
             mode=data.mode,
             reference_note=data.reference_note,
         )
         self.db.add(repayment)
 
-        advance.outstanding = float(advance.outstanding) - data.amount
-        if advance.outstanding <= 0:
+        remaining = _to_money(dec_outstanding - dec_repay)
+        advance.outstanding = float(remaining)
+        if remaining <= Decimal("0.00"):
             advance.status = AdvanceStatus.REPAID.value
 
-        # Create ledger entry (credit — repayment)
         await self._create_ledger_entry(
             employee_id=advance.employee_id,
             entry_type=LedgerEntryType.ADVANCE_REPAYMENT.value,
-            amount=data.amount,
+            amount=dec_repay,
             description=f"Advance repayment ({data.mode})",
             created_by=user_id,
             reference_id=advance.id,

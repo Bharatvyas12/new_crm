@@ -154,9 +154,14 @@ export const subscribeToWebPush = async (userCode?: string): Promise<boolean> =>
 
       // 3. Send subscription to backend
       const { API_BASE_URL } = await import("@/lib/api");
+      const { getSyncToken } = await import("@/lib/syncEngine");
+      const token = getSyncToken();
       const res = await fetch(`${API_BASE_URL}/sync/push-subscribe`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { "X-Sync-Token": token } : {}),
+        },
         body: JSON.stringify({
           subscription: subJSON,
           employeeCode: code,
@@ -179,9 +184,14 @@ export const subscribeToWebPush = async (userCode?: string): Promise<boolean> =>
 export const triggerTestPhonePush = async (): Promise<{ success: boolean; registered: number; message: string }> => {
   try {
     const { API_BASE_URL } = await import("@/lib/api");
+    const { getSyncToken } = await import("@/lib/syncEngine");
+    const token = getSyncToken();
     const res = await fetch(`${API_BASE_URL}/sync/test-push`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { "X-Sync-Token": token } : {}),
+      },
     });
     if (res.ok) {
       const data = await res.json();

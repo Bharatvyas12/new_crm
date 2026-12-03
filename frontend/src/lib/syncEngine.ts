@@ -6,7 +6,37 @@ import { sendSystemPhoneNotification, playNotificationTune } from "./phoneNotifi
 
 const VERSION_KEY = "wcrm_store_version_v5";
 const UPDATED_AT_KEY = "wcrm_store_updated_at_v5";
+const SYNC_TOKEN_KEY = "wcrm_sync_token";
 let isSyncing = false;
+
+export const getSyncToken = (): string | null => {
+  if (typeof window === "undefined") return null;
+  try {
+    return localStorage.getItem(SYNC_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+};
+
+export const setSyncToken = (token: string | null) => {
+  if (typeof window === "undefined") return;
+  try {
+    if (token) {
+      localStorage.setItem(SYNC_TOKEN_KEY, token);
+    } else {
+      localStorage.removeItem(SYNC_TOKEN_KEY);
+    }
+  } catch {}
+};
+
+const getSyncHeaders = (extra?: Record<string, string>): Record<string, string> => {
+  const token = getSyncToken();
+  return {
+    ...NO_CACHE_HEADERS,
+    ...(token ? { "X-Sync-Token": token } : {}),
+    ...(extra || {}),
+  };
+};
 let syncInitialized = false;
 let pollingTimer: NodeJS.Timeout | null = null;
 let lastKnownUpdatedAt = "";
@@ -126,10 +156,7 @@ export const pushStoreToCloud = async (
     try {
       response = await fetch(`${baseUrl}/sync/store?_t=${Date.now()}`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...NO_CACHE_HEADERS,
-        },
+        headers: getSyncHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           data: outgoingData,
           client_version: currentVersion,
@@ -144,10 +171,7 @@ export const pushStoreToCloud = async (
         // Fallback to direct Render URL if Vercel proxy rewrite encounters network glitch
         response = await fetch(`${DIRECT_RENDER_URL}/sync/store?_t=${Date.now()}`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...NO_CACHE_HEADERS,
-          },
+          headers: getSyncHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({
             data: outgoingData,
             client_version: currentVersion,
@@ -162,6 +186,12 @@ export const pushStoreToCloud = async (
       }
     }
     clearTimeout(timeout);
+
+    if (response.status === 401 && typeof window !== "undefined") {
+      setSyncToken(null);
+      window.dispatchEvent(new Event("wcrm_auth_expired"));
+      return false;
+    }
 
     if (response.ok) {
       isCloudOnline = true;
@@ -206,6 +236,7 @@ let activePullPromise: Promise<CRMStoreData | null> | null = null;
 
 export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMStoreData | null> => {
   if (typeof window === "undefined") return null;
+  if (!getSyncToken()) return null;
   if (!force && activePullPromise) {
     return activePullPromise;
   }
@@ -225,11 +256,17 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
 
           const verRes = await fetch(`${baseUrl}/sync/version?_t=${Date.now()}`, {
             cache: "no-store",
-            headers: NO_CACHE_HEADERS,
+            headers: getSyncHeaders(),
             signal: controller.signal,
           });
           clearTimeout(timeout);
 
+          if (verRes.status === 401) {
+            setSyncToken(null);
+            window.dispatchEvent(new Event("wcrm_auth_expired"));
+            isSyncing = false;
+            return null;
+          }
           if (verRes.ok) {
             isCloudOnline = true;
             const verData = await verRes.json();
@@ -251,14 +288,14 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
     try {
       response = await fetch(`${baseUrl}/sync/store?_t=${Date.now()}`, {
         cache: "no-store",
-        headers: NO_CACHE_HEADERS,
+        headers: getSyncHeaders(),
         signal: controller.signal,
       });
     } catch (primaryErr) {
       if (baseUrl !== DIRECT_RENDER_URL) {
         response = await fetch(`${DIRECT_RENDER_URL}/sync/store?_t=${Date.now()}`, {
           cache: "no-store",
-          headers: NO_CACHE_HEADERS,
+          headers: getSyncHeaders(),
           signal: controller.signal,
         });
       } else {
@@ -266,6 +303,12 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
       }
     }
     clearTimeout(timeout);
+
+    if (response.status === 401) {
+      setSyncToken(null);
+      window.dispatchEvent(new Event("wcrm_auth_expired"));
+      return null;
+    }
 
     if (response.ok) {
       isCloudOnline = true;
@@ -649,6 +692,76 @@ export const resetAndResyncFromCloud = async (): Promise<boolean> => {
   }
 };
 
+export interface SyncLoginResult {
+  ok: boolean;
+  conflict?: boolean;
+  invalidCredentials?: boolean;
+  networkError?: boolean;
+  syncToken?: string;
+  sessionId?: string;
+  role?: "ADMIN" | "EMPLOYEE";
+  user?: {
+    id: string;
+    email: string;
+    full_name: string;
+    name: string;
+    role: "ADMIN" | "EMPLOYEE";
+    employee_id: string;
+    is_superuser?: boolean;
+    sessionId?: string;
+  };
+  deviceName?: string;
+  loggedInAt?: string;
+  message?: string;
+}
+
+export const syncLogin = async (params: {
+  identifier: string;
+  password: string;
+  deviceName?: string;
+}): Promise<SyncLoginResult> => {
+  try {
+    const res = await fetch(`${getApiBaseUrl()}/sync/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...NO_CACHE_HEADERS },
+      body: JSON.stringify(params),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (res.status === 409) {
+      const detail = body?.detail && typeof body.detail === "object" ? body.detail : {};
+      return {
+        ok: false,
+        conflict: true,
+        deviceName: detail.deviceName || "another device",
+        loggedInAt: detail.loggedInAt || "",
+        message: detail.message || "Account already active on another device.",
+      };
+    }
+    if (res.status === 401 || res.status === 400) {
+      return {
+        ok: false,
+        invalidCredentials: true,
+        message: typeof body?.detail === "string" ? body.detail : "Invalid credentials.",
+      };
+    }
+    if (!res.ok) {
+      return { ok: false, message: "Login failed." };
+    }
+    if (body?.syncToken) {
+      setSyncToken(body.syncToken);
+    }
+    return {
+      ok: true,
+      syncToken: body.syncToken,
+      sessionId: body.sessionId,
+      role: body.role,
+      user: body.user,
+    };
+  } catch {
+    return { ok: false, networkError: true, message: "Unable to connect to authentication server." };
+  }
+};
+
 export interface ClaimSessionResponse {
   ok: boolean;
   conflict?: boolean;
@@ -669,7 +782,7 @@ export const claimSessionLock = async (params: {
   try {
     const res = await fetch(`${getApiBaseUrl()}/sync/session/claim`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...NO_CACHE_HEADERS },
+      headers: getSyncHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(params),
     });
     const body = await res.json().catch(() => ({}));
@@ -700,7 +813,7 @@ export const releaseSessionLock = async (params: {
   try {
     const res = await fetch(`${getApiBaseUrl()}/sync/session/release`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...NO_CACHE_HEADERS },
+      headers: getSyncHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(params),
     });
     if (res.ok) {
@@ -727,7 +840,7 @@ export const requestEmployeeLocationPing = async (
   try {
     const res = await fetch(`${getApiBaseUrl()}/sync/location/request`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...NO_CACHE_HEADERS },
+      headers: getSyncHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ employeeCode, requestedBy }),
     });
     const body = await res.json().catch(() => ({}));
@@ -755,7 +868,7 @@ export const respondEmployeeLocationPing = async (params: {
   try {
     const res = await fetch(`${getApiBaseUrl()}/sync/location/respond`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...NO_CACHE_HEADERS },
+      headers: getSyncHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
         ...params,
         capturedAt: new Date().toISOString(),
@@ -802,7 +915,7 @@ export const fetchEmployeeLocationStatus = async (
 ): Promise<EmployeeLocationStatusResponse | null> => {
   try {
     const res = await fetch(`${getApiBaseUrl()}/sync/location/status/${encodeURIComponent(employeeCode)}`, {
-      headers: { ...NO_CACHE_HEADERS },
+      headers: getSyncHeaders(),
       cache: "no-store",
     });
     if (!res.ok) return null;

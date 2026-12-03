@@ -2,16 +2,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
 from sqlalchemy.exc import IntegrityError
 from app.models.attendance import (
-    AttendanceRecord, AttendanceEvent, AttendanceCorrection,
+    AttendanceRecord, AttendanceEvent, AttendanceCorrection, QRToken,
     DayClassification, EventType, CorrectionStatus,
 )
+from app.models.settings import BusinessSetting
 from app.schemas.attendance import (
     CheckInRequest, CheckOutRequest, CorrectionRequest, CorrectionReviewRequest,
 )
-from app.exceptions import NotFoundError, BusinessRuleError, ConflictError
-from datetime import datetime, timezone, timedelta, date
+from app.utils.geo import is_within_geofence
+from app.exceptions import NotFoundError, BusinessRuleError, ConflictError, ForbiddenError
+from datetime import datetime, timezone, timedelta
 import uuid
 import math
+
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
 
 
 def ensure_utc(dt: datetime | None) -> datetime | None:
@@ -20,6 +24,10 @@ def ensure_utc(dt: datetime | None) -> datetime | None:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def to_business_tz(dt: datetime) -> datetime:
+    return ensure_utc(dt).astimezone(IST_TZ)
 
 
 class AttendanceService:
@@ -39,8 +47,25 @@ class AttendanceService:
         self.full_day_threshold = full_day_threshold
         self.half_day_threshold = half_day_threshold
 
+    async def _get_geofence_config(self) -> tuple[float, float, float] | None:
+        res = await self.db.execute(
+            select(BusinessSetting).where(
+                BusinessSetting.key.in_(["shop_latitude", "shop_longitude", "geofence_radius_m", "latitude", "longitude", "geofenceRadiusM"])
+            )
+        )
+        rows = {row.key: row.value for row in res.scalars().all()}
+        lat_raw = rows.get("shop_latitude") or rows.get("latitude")
+        lng_raw = rows.get("shop_longitude") or rows.get("longitude")
+        rad_raw = rows.get("geofence_radius_m") or rows.get("geofenceRadiusM")
+        if lat_raw is not None and lng_raw is not None:
+            try:
+                return float(lat_raw), float(lng_raw), float(rad_raw or 50.0)
+            except (TypeError, ValueError):
+                return None
+        return None
+
     async def get_today_status(self, employee_id: uuid.UUID) -> dict:
-        today = datetime.now(timezone.utc).date().isoformat()
+        today = datetime.now(IST_TZ).date().isoformat()
         result = await self.db.execute(
             select(AttendanceRecord).where(
                 and_(
@@ -66,7 +91,6 @@ class AttendanceService:
         )
         has_checked_out = record.check_out_time is not None
 
-        # Calculate current work duration
         work_minutes = 0.0
         if record.check_in_time and not has_checked_out:
             ci_utc = ensure_utc(record.check_in_time)
@@ -86,8 +110,9 @@ class AttendanceService:
     async def check_in(
         self, employee_id: uuid.UUID, data: CheckInRequest
     ) -> AttendanceRecord:
-        today = datetime.now(timezone.utc).date().isoformat()
         now = datetime.now(timezone.utc)
+        now_local = now.astimezone(IST_TZ)
+        today = now_local.date().isoformat()
 
         # Check if already checked in today
         existing = await self.db.execute(
@@ -111,9 +136,48 @@ class AttendanceService:
             if dup.scalars().first():
                 raise ConflictError("Duplicate check-in request")
 
-        # Determine if late based on configured shift start & grace minutes
-        is_late = now.hour > self.shift_start_hour or (
-            now.hour == self.shift_start_hour and now.minute > self.grace_minutes
+        # Require GPS or QR verification
+        has_gps = data.latitude is not None and data.longitude is not None
+        has_qr = bool(data.qr_token and data.qr_token.strip())
+        if not has_gps and not has_qr:
+            raise BusinessRuleError("GPS coordinates or a valid QR token are required to check in")
+
+        verification_mode = "GPS" if has_gps else "QR"
+        qr_verified = False
+
+        if has_qr:
+            qr_res = await self.db.execute(
+                select(QRToken).where(QRToken.nonce == data.qr_token.strip())
+            )
+            qr_row = qr_res.scalars().first()
+            if qr_row:
+                if qr_row.is_used:
+                    raise BusinessRuleError("QR token has already been used")
+                if ensure_utc(qr_row.expires_at) < now:
+                    raise BusinessRuleError("QR token has expired")
+                qr_row.is_used = True
+                qr_row.used_by_employee_id = employee_id
+                qr_verified = True
+                verification_mode = "QR"
+            elif not has_gps:
+                raise BusinessRuleError("Invalid or unknown QR token")
+
+        geofence_cfg = await self._get_geofence_config()
+        if geofence_cfg and not qr_verified:
+            if not has_gps:
+                raise BusinessRuleError("GPS coordinates or a valid QR token are required")
+            fence_lat, fence_lon, radius_m = geofence_cfg
+            within, dist_m = is_within_geofence(
+                data.latitude, data.longitude, fence_lat, fence_lon, radius_m
+            )
+            if not within:
+                raise BusinessRuleError(
+                    f"Outside shop geofence ({dist_m}m away, max {radius_m}m allowed)"
+                )
+
+        # Determine if late based on local shift start & grace minutes
+        is_late = now_local.hour > self.shift_start_hour or (
+            now_local.hour == self.shift_start_hour and now_local.minute > self.grace_minutes
         )
 
         record = AttendanceRecord(
@@ -124,6 +188,7 @@ class AttendanceService:
             check_in_longitude=data.longitude,
             check_in_accuracy=data.accuracy,
             qr_token_used=data.qr_token,
+            verification_mode=verification_mode,
             is_late=is_late,
             is_early_checkout=False,
             day_classification=DayClassification.PARTIAL_DAY.value,
@@ -131,7 +196,6 @@ class AttendanceService:
         self.db.add(record)
         await self.db.flush()
 
-        # Record event
         event = AttendanceEvent(
             record_id=record.id,
             event_type=EventType.CHECK_IN.value,
@@ -154,10 +218,9 @@ class AttendanceService:
     async def check_out(
         self, employee_id: uuid.UUID, data: CheckOutRequest
     ) -> AttendanceRecord:
-        today = datetime.now(timezone.utc).date().isoformat()
         now = datetime.now(timezone.utc)
+        today = now.astimezone(IST_TZ).date().isoformat()
 
-        # Idempotency check for check_out
         if data.idempotency_key:
             dup = await self.db.execute(
                 select(AttendanceEvent).where(
@@ -181,7 +244,6 @@ class AttendanceService:
         if record.check_out_time:
             raise BusinessRuleError("Already checked out")
 
-        # End any active break and prevent double counting
         if record.break_start_time and not record.break_end_time:
             record.break_end_time = now
             bs_utc = ensure_utc(record.break_start_time)
@@ -191,11 +253,8 @@ class AttendanceService:
             ) + break_dur
 
         record.check_out_time = now
-
-        # Calculate work hours & classification
         self._compute_work_hours(record)
 
-        # Record event
         event = AttendanceEvent(
             record_id=record.id,
             event_type=EventType.CHECK_OUT.value,
@@ -214,8 +273,8 @@ class AttendanceService:
         return record
 
     async def start_break(self, employee_id: uuid.UUID) -> None:
-        today = datetime.now(timezone.utc).date().isoformat()
         now = datetime.now(timezone.utc)
+        today = now.astimezone(IST_TZ).date().isoformat()
 
         result = await self.db.execute(
             select(AttendanceRecord).where(
@@ -243,8 +302,8 @@ class AttendanceService:
         await self.db.flush()
 
     async def end_break(self, employee_id: uuid.UUID) -> None:
-        today = datetime.now(timezone.utc).date().isoformat()
         now = datetime.now(timezone.utc)
+        today = now.astimezone(IST_TZ).date().isoformat()
 
         result = await self.db.execute(
             select(AttendanceRecord).where(
@@ -274,7 +333,7 @@ class AttendanceService:
         await self.db.flush()
 
     def _compute_work_hours(self, record: AttendanceRecord) -> None:
-        """Calculate work hours, overtime, and day classification."""
+        """Calculate work hours, overtime, and day classification in local business time."""
         if not record.check_in_time or not record.check_out_time:
             return
 
@@ -285,10 +344,8 @@ class AttendanceService:
         worked_seconds = max(0.0, total_seconds - break_seconds)
         worked_hours = worked_seconds / 3600.0
 
-        # Round to 2 decimal places
         record.work_hours = round(worked_hours, 2)
 
-        # Day classification thresholds
         if worked_hours >= self.full_day_threshold:
             record.day_classification = DayClassification.FULL_DAY.value
         elif worked_hours >= self.half_day_threshold:
@@ -298,18 +355,17 @@ class AttendanceService:
         else:
             record.day_classification = DayClassification.ABSENT.value
 
-        # Overtime: after full_day_threshold hours, in 30-min blocks, max 4h
         raw_overtime = max(0.0, worked_hours - self.full_day_threshold)
         overtime = 0.0
         if raw_overtime > 0:
-            overtime = math.floor(raw_overtime * 2) / 2  # 30-min blocks
-            overtime = min(overtime, 4.0)  # Cap at 4 hours
+            overtime = math.floor(raw_overtime * 2) / 2
+            overtime = min(overtime, 4.0)
         record.overtime_hours = round(overtime, 2)
 
-        # Early checkout check
-        if record.check_out_time.hour < self.shift_end_hour - 1 or (
-            record.check_out_time.hour == self.shift_end_hour - 1
-            and record.check_out_time.minute < 50
+        co_local = co_utc.astimezone(IST_TZ)
+        if co_local.hour < self.shift_end_hour - 1 or (
+            co_local.hour == self.shift_end_hour - 1
+            and co_local.minute < 50
         ):
             record.is_early_checkout = worked_hours < self.full_day_threshold
         else:
@@ -367,6 +423,19 @@ class AttendanceService:
     async def submit_correction(
         self, employee_id: uuid.UUID, data: CorrectionRequest
     ) -> AttendanceCorrection:
+        rec_res = await self.db.execute(
+            select(AttendanceRecord).where(AttendanceRecord.id == data.record_id)
+        )
+        record = rec_res.scalars().first()
+        if not record:
+            raise NotFoundError("AttendanceRecord", str(data.record_id))
+        if str(record.employee_id) != str(employee_id):
+            raise ForbiddenError("You can only submit corrections for your own attendance records")
+
+        if data.requested_check_in and data.requested_check_out:
+            if ensure_utc(data.requested_check_out) <= ensure_utc(data.requested_check_in):
+                raise BusinessRuleError("requested_check_out must be after requested_check_in")
+
         correction = AttendanceCorrection(
             record_id=data.record_id,
             employee_id=employee_id,
@@ -385,6 +454,9 @@ class AttendanceService:
         reviewer_id: uuid.UUID,
         data: CorrectionReviewRequest,
     ) -> None:
+        if data.status not in (CorrectionStatus.APPROVED.value, CorrectionStatus.REJECTED.value):
+            raise BusinessRuleError(f"Invalid correction review status: {data.status}")
+
         result = await self.db.execute(
             select(AttendanceCorrection).where(
                 AttendanceCorrection.id == correction_id
@@ -393,12 +465,13 @@ class AttendanceService:
         correction = result.scalars().first()
         if not correction:
             raise NotFoundError("Correction", str(correction_id))
+        if correction.status != CorrectionStatus.PENDING.value:
+            raise BusinessRuleError("Only pending corrections can be reviewed")
 
         correction.status = data.status
         correction.reviewed_by = reviewer_id
         correction.review_note = data.review_note
 
-        # If approved, apply corrections to the attendance record
         if data.status == CorrectionStatus.APPROVED.value:
             rec_result = await self.db.execute(
                 select(AttendanceRecord).where(

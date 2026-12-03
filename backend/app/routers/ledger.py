@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.schemas.ledger import AdvanceRequest, AdvanceReviewRequest, RepaymentCreate
 from app.services.ledger_service import LedgerService
-from app.dependencies import require
+from app.dependencies import require, require_employee_id
 from app.models.user import User
 import uuid
 import io
@@ -46,14 +46,16 @@ async def list_ledger_entries(
 
 @router.get("/me")
 async def my_ledger(
+    date_from: str | None = None,
+    date_to: str | None = None,
     skip: int = Query(0, ge=0, le=10000),
     limit: int = Query(50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("ledger.read.self")),
 ):
+    emp_id = require_employee_id(user)
     service = LedgerService(db)
-    emp_id = user.employee.id if user.employee else None
-    return await service.get_employee_ledger(emp_id, skip, limit)
+    return await service.get_employee_ledger(emp_id, skip, limit, date_from, date_to)
 
 
 @router.post("/advances")
@@ -62,8 +64,9 @@ async def request_advance(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("ledger.advance.request")),
 ):
+    emp_id = require_employee_id(user)
     service = LedgerService(db)
-    advance = await service.request_advance(user.employee.id, data)
+    advance = await service.request_advance(emp_id, data)
     return {"message": "Advance requested", "id": str(advance.id)}
 
 
@@ -83,8 +86,9 @@ async def my_advances(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("ledger.read.self")),
 ):
+    emp_id = require_employee_id(user)
     service = LedgerService(db)
-    return await service.list_advances(employee_id=user.employee.id)
+    return await service.list_advances(employee_id=emp_id)
 
 
 @router.post("/advances/{advance_id}/review")

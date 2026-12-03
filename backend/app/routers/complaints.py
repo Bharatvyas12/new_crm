@@ -3,7 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.schemas.complaint import ComplaintCreate, ComplaintStatusUpdate, CommentCreate
 from app.services.complaint_service import ComplaintService
-from app.dependencies import require
+from app.dependencies import require, require_employee_id, user_has_permission
 from app.models.user import User
 import uuid
 
@@ -25,8 +25,9 @@ async def create_complaint(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("complaints.create.self")),
 ):
+    emp_id = require_employee_id(user)
     service = ComplaintService(db)
-    complaint = await service.create_complaint(user.employee.id, data)
+    complaint = await service.create_complaint(emp_id, data)
     return {"message": "Complaint submitted", "id": str(complaint.id)}
 
 
@@ -50,9 +51,10 @@ async def my_complaints(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("complaints.read.self")),
 ):
+    emp_id = require_employee_id(user)
     service = ComplaintService(db)
     return await service.list_complaints(
-        employee_id=user.employee.id if user.employee else None,
+        employee_id=emp_id,
         status=status, skip=skip, limit=limit,
     )
 
@@ -63,8 +65,14 @@ async def get_complaint(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("complaints.read.self")),
 ):
+    is_admin = await user_has_permission(db, user, "complaints.read.all")
+    emp_id = None if is_admin else require_employee_id(user)
     service = ComplaintService(db)
-    return await service.get_complaint(complaint_id)
+    return await service.get_complaint_for_actor(
+        complaint_id=complaint_id,
+        actor_employee_id=emp_id,
+        is_admin=is_admin,
+    )
 
 
 @router.post("/{complaint_id}/status")
@@ -86,6 +94,14 @@ async def add_comment(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require("complaints.read.self")),
 ):
+    is_manager = await user_has_permission(db, user, "complaints.manage")
+    emp_id = None if is_manager else require_employee_id(user)
     service = ComplaintService(db)
-    comment = await service.add_comment(complaint_id, user.id, data)
+    comment = await service.add_comment(
+        complaint_id=complaint_id,
+        user_id=user.id,
+        data=data,
+        actor_employee_id=emp_id,
+        is_manager=is_manager,
+    )
     return {"message": "Comment added", "id": str(comment.id)}

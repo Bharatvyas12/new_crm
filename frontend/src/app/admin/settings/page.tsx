@@ -211,8 +211,11 @@ export default function SettingsPage() {
     } else if (confirmModal === "RESET_CLOUD") {
       setConfirmModal(null);
       try {
-        const res = await fetch("https://new-crm-c339.onrender.com/api/v1/sync/reset", {
+        const { getApiBaseUrl, getSyncToken } = await import("@/lib/syncEngine");
+        const token = getSyncToken();
+        const res = await fetch(`${getApiBaseUrl()}/sync/reset`, {
           method: "POST",
+          headers: token ? { "X-Sync-Token": token } : {},
         });
         if (res.ok) {
           resetCRMStoreToClean();

@@ -1,5 +1,6 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
+from sqlalchemy.orm import selectinload
 from app.models.payroll import PayrollRun, PayrollSalaryRecord, PayrollRuleSnapshot, PayrollRunStatus
 from app.models.employee import Employee
 from app.models.attendance import AttendanceRecord, DayClassification
@@ -294,3 +295,98 @@ class PayrollService:
         )
         runs = result.scalars().all()
         return {"runs": runs, "total": total}
+
+    async def get_employee_payslips(
+        self, employee_id: uuid.UUID, skip: int = 0, limit: int = 24
+    ) -> dict:
+        query = (
+            select(PayrollSalaryRecord)
+            .join(PayrollRun, PayrollSalaryRecord.payroll_run_id == PayrollRun.id)
+            .where(
+                and_(
+                    PayrollSalaryRecord.employee_id == employee_id,
+                    PayrollRun.status.in_([PayrollRunStatus.APPROVED.value, PayrollRunStatus.PAID.value]),
+                )
+            )
+            .options(selectinload(PayrollSalaryRecord.payroll_run))
+        )
+        count_query = (
+            select(func.count(PayrollSalaryRecord.id))
+            .join(PayrollRun, PayrollSalaryRecord.payroll_run_id == PayrollRun.id)
+            .where(
+                and_(
+                    PayrollSalaryRecord.employee_id == employee_id,
+                    PayrollRun.status.in_([PayrollRunStatus.APPROVED.value, PayrollRunStatus.PAID.value]),
+                )
+            )
+        )
+        total = (await self.db.execute(count_query)).scalar() or 0
+        result = await self.db.execute(
+            query.order_by(PayrollRun.period_start.desc()).offset(skip).limit(limit)
+        )
+        rows = result.scalars().all()
+        payslips = [
+            {
+                "id": str(r.id),
+                "payroll_run_id": str(r.payroll_run_id),
+                "period_start": r.payroll_run.period_start if r.payroll_run else None,
+                "period_end": r.payroll_run.period_end if r.payroll_run else None,
+                "run_status": r.payroll_run.status if r.payroll_run else None,
+                "days_present": float(r.days_present),
+                "half_days": float(r.half_days),
+                "absent_days": float(r.absent_days),
+                "overtime_hours": float(r.overtime_hours),
+                "base_salary": float(r.base_salary),
+                "overtime_pay": float(r.overtime_pay),
+                "gross_salary": float(r.gross_salary),
+                "unpaid_leave_deduction": float(r.unpaid_leave_deduction),
+                "advance_deduction": float(r.advance_deduction),
+                "other_deductions": float(r.other_deductions),
+                "total_deductions": float(r.total_deductions),
+                "net_salary": float(r.net_salary),
+            }
+            for r in rows
+        ]
+        return {"payslips": payslips, "total": total}
+
+    async def get_employee_payslip_detail(
+        self, employee_id: uuid.UUID, record_id: uuid.UUID
+    ) -> dict:
+        result = await self.db.execute(
+            select(PayrollSalaryRecord)
+            .join(PayrollRun, PayrollSalaryRecord.payroll_run_id == PayrollRun.id)
+            .where(
+                and_(
+                    PayrollSalaryRecord.id == record_id,
+                    PayrollSalaryRecord.employee_id == employee_id,
+                    PayrollRun.status.in_([PayrollRunStatus.APPROVED.value, PayrollRunStatus.PAID.value]),
+                )
+            )
+            .options(selectinload(PayrollSalaryRecord.payroll_run))
+        )
+        r = result.scalars().first()
+        if not r:
+            raise NotFoundError("Payslip", str(record_id))
+        return {
+            "id": str(r.id),
+            "payroll_run_id": str(r.payroll_run_id),
+            "period_start": r.payroll_run.period_start if r.payroll_run else None,
+            "period_end": r.payroll_run.period_end if r.payroll_run else None,
+            "run_status": r.payroll_run.status if r.payroll_run else None,
+            "total_working_days": r.total_working_days,
+            "days_present": float(r.days_present),
+            "half_days": float(r.half_days),
+            "absent_days": float(r.absent_days),
+            "overtime_hours": float(r.overtime_hours),
+            "leave_days_paid": float(r.leave_days_paid),
+            "leave_days_unpaid": float(r.leave_days_unpaid),
+            "base_salary": float(r.base_salary),
+            "overtime_pay": float(r.overtime_pay),
+            "gross_salary": float(r.gross_salary),
+            "unpaid_leave_deduction": float(r.unpaid_leave_deduction),
+            "advance_deduction": float(r.advance_deduction),
+            "other_deductions": float(r.other_deductions),
+            "total_deductions": float(r.total_deductions),
+            "net_salary": float(r.net_salary),
+            "created_at": str(r.created_at),
+        }

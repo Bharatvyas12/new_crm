@@ -1,6 +1,7 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from typing import Literal
 import uuid
-from datetime import datetime
+from datetime import datetime, date
 
 
 class LeaveTypeResponse(BaseModel):
@@ -18,12 +19,20 @@ class LeaveApplyRequest(BaseModel):
     leave_type_id: uuid.UUID
     start_date: str  # YYYY-MM-DD
     end_date: str
-    period: str = "FULL_DAY"  # FULL_DAY, FIRST_HALF, SECOND_HALF
+    period: Literal["FULL_DAY", "FIRST_HALF", "SECOND_HALF"] = "FULL_DAY"
     reason: str | None = None
+
+    @field_validator("start_date", "end_date")
+    @classmethod
+    def validate_iso_date(cls, v: str) -> str:
+        try:
+            return date.fromisoformat((v or "").strip()).isoformat()
+        except ValueError:
+            raise ValueError("Invalid date format. Expected YYYY-MM-DD")
 
 
 class LeaveReviewRequest(BaseModel):
-    status: str  # APPROVED or REJECTED
+    status: Literal["APPROVED", "REJECTED"]
     review_note: str | None = None
 
 

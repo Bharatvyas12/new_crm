@@ -1,8 +1,8 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
 from app.models.order import Order, OrderClaim, OrderLifecycleEvent, OrderStatus
-from app.schemas.order import OrderCreate, OrderStatusUpdate, PODRequest
-from app.exceptions import NotFoundError, BusinessRuleError, ConflictError
+from app.schemas.order import OrderCreate, PODRequest
+from app.exceptions import NotFoundError, BusinessRuleError, ConflictError, ForbiddenError
 from datetime import datetime, timezone
 import uuid
 
@@ -12,9 +12,16 @@ class OrderService:
         self.db = db
 
     async def _generate_order_number(self) -> str:
-        result = await self.db.execute(select(func.count(Order.id)))
-        count = result.scalar() or 0
-        return f"ORD-{count + 1:04d}"
+        result = await self.db.execute(select(func.max(Order.order_number)))
+        max_code = result.scalar()
+        next_num = 1
+        if max_code and isinstance(max_code, str) and "-" in max_code:
+            try:
+                next_num = int(max_code.split("-")[-1]) + 1
+            except ValueError:
+                count_res = await self.db.execute(select(func.count(Order.id)))
+                next_num = (count_res.scalar() or 0) + 1
+        return f"ORD-{next_num:04d}"
 
     async def create_order(self, data: OrderCreate, user_id: uuid.UUID) -> Order:
         order_number = await self._generate_order_number()
@@ -62,9 +69,8 @@ class OrderService:
         return order
 
     async def claim_order(
-        self, order_id: uuid.UUID, employee_id: uuid.UUID
+        self, order_id: uuid.UUID, employee_id: uuid.UUID, user_id: uuid.UUID | None = None
     ) -> OrderClaim:
-        # Atomic lock — SELECT FOR UPDATE prevents race conditions
         result = await self.db.execute(
             select(Order)
             .where(Order.id == order_id)
@@ -76,7 +82,6 @@ class OrderService:
         if order.status != OrderStatus.BROADCASTED.value:
             raise BusinessRuleError("Order is not available for claiming")
 
-        # Max active claims guard (default: 3)
         claims_result = await self.db.execute(
             select(func.count(OrderClaim.id)).where(
                 and_(
@@ -89,7 +94,6 @@ class OrderService:
         if active_claims >= 3:
             raise BusinessRuleError("Maximum active claims limit reached (3)")
 
-        # Claim the order
         order.status = OrderStatus.CLAIMED.value
         order.claimed_by_employee_id = employee_id
         order.claimed_at = datetime.now(timezone.utc)
@@ -105,22 +109,43 @@ class OrderService:
             order_id=order_id,
             from_status=OrderStatus.BROADCASTED.value,
             to_status=OrderStatus.CLAIMED.value,
-            changed_by=employee_id,
+            changed_by=user_id or employee_id,
         )
         self.db.add(event)
         await self.db.flush()
         return claim
 
+    def _assert_order_ownership(
+        self,
+        order: Order,
+        actor_employee_id: uuid.UUID | None,
+        is_manager: bool,
+    ) -> None:
+        if is_manager:
+            return
+        if not actor_employee_id or str(order.claimed_by_employee_id) != str(actor_employee_id):
+            raise ForbiddenError("You can only modify orders claimed by you")
+
     async def update_order_status(
-        self, order_id: uuid.UUID, status: str, user_id: uuid.UUID, notes: str | None = None
+        self,
+        order_id: uuid.UUID,
+        status: str,
+        user_id: uuid.UUID,
+        notes: str | None = None,
+        actor_employee_id: uuid.UUID | None = None,
+        is_manager: bool = False,
     ) -> Order:
         order = await self.get_order(order_id)
+        self._assert_order_ownership(order, actor_employee_id, is_manager)
+
+        if status == OrderStatus.DELIVERED.value:
+            raise BusinessRuleError("Delivery must be completed via /deliver with Proof of Delivery")
 
         valid_transitions = {
             "CLAIMED": ["PACKING", "CANCELLED"],
             "PACKING": ["PACKED", "CANCELLED"],
             "PACKED": ["READY_FOR_DELIVERY", "CANCELLED"],
-            "READY_FOR_DELIVERY": ["DELIVERED", "CANCELLED"],
+            "READY_FOR_DELIVERY": ["CANCELLED"],
         }
         allowed = valid_transitions.get(order.status, [])
         if status not in allowed:
@@ -130,6 +155,20 @@ class OrderService:
 
         old_status = order.status
         order.status = status
+
+        if status == OrderStatus.CANCELLED.value:
+            now = datetime.now(timezone.utc)
+            claims_result = await self.db.execute(
+                select(OrderClaim).where(
+                    and_(
+                        OrderClaim.order_id == order_id,
+                        OrderClaim.is_active == True,
+                    )
+                )
+            )
+            for claim in claims_result.scalars().all():
+                claim.is_active = False
+                claim.released_at = now
 
         event = OrderLifecycleEvent(
             order_id=order_id,
@@ -143,18 +182,27 @@ class OrderService:
         return order
 
     async def deliver_order(
-        self, order_id: uuid.UUID, pod_data: PODRequest, user_id: uuid.UUID
+        self,
+        order_id: uuid.UUID,
+        pod_data: PODRequest,
+        user_id: uuid.UUID,
+        actor_employee_id: uuid.UUID | None = None,
+        is_manager: bool = False,
     ) -> Order:
         order = await self.get_order(order_id)
+        self._assert_order_ownership(order, actor_employee_id, is_manager)
+
         if order.status != OrderStatus.READY_FOR_DELIVERY.value:
             raise BusinessRuleError("Order is not ready for delivery")
+        if not (pod_data.photo_url or pod_data.signature_url):
+            raise BusinessRuleError("Proof of Delivery photo or signature URL is required")
 
+        now = datetime.now(timezone.utc)
         order.status = OrderStatus.DELIVERED.value
-        order.delivered_at = datetime.now(timezone.utc)
+        order.delivered_at = now
         order.pod_photo_url = pod_data.photo_url
         order.pod_signature_url = pod_data.signature_url
 
-        # Deactivate the claim
         claims_result = await self.db.execute(
             select(OrderClaim).where(
                 and_(
@@ -165,6 +213,7 @@ class OrderService:
         )
         for claim in claims_result.scalars().all():
             claim.is_active = False
+            claim.released_at = now
 
         event = OrderLifecycleEvent(
             order_id=order_id,
@@ -198,7 +247,6 @@ class OrderService:
         result = await self.db.execute(
             select(Order)
             .where(Order.claimed_by_employee_id == employee_id)
-            .where(Order.status.in_(["CLAIMED", "PACKING", "PACKED", "READY_FOR_DELIVERY"]))
             .order_by(Order.claimed_at.desc())
         )
         orders = result.scalars().all()
