@@ -1364,7 +1364,7 @@ def _enforce_employee_sync_guards(
     incoming.pop("ledger", None)
     incoming.pop("auditLogs", None)
 
-    # 2. Prevent self-approval of leaves, advances, corrections
+    # 2. Prevent self-approval of leaves, advances, corrections (allow employee self-cancel of PENDING leaves)
     existing_leaves = {str(l.get("id")): l for l in (current_store.get("leaves") or []) if isinstance(l, dict) and l.get("id")}
     guarded_leaves = []
     for lv in (incoming.get("leaves") or []):
@@ -1373,13 +1373,53 @@ def _enforce_employee_sync_guards(
         lid = str(lv.get("id") or "")
         prev = existing_leaves.get(lid)
         if prev:
-            lv = {**lv, "status": prev.get("status")}
+            prev_status = prev.get("status")
+            is_owner = str(prev.get("employeeCode") or "").strip().upper() == caller_code
+            if is_owner and prev_status == "PENDING" and lv.get("status") == "CANCELLED":
+                lv = {**lv, "status": "CANCELLED"}
+            else:
+                lv = {**lv, "status": prev_status}
         else:
             if str(lv.get("employeeCode") or "").strip().upper() != caller_code:
                 continue
             lv = {**lv, "status": "PENDING"}
         guarded_leaves.append(lv)
     incoming["leaves"] = guarded_leaves
+
+    # 2b. Guard complaints: employees can only create/comment on own or PUBLIC tickets with isInternal=False
+    existing_complaints = {str(c.get("id")): c for c in (current_store.get("complaints") or []) if isinstance(c, dict) and c.get("id")}
+    guarded_complaints = []
+    for cp in (incoming.get("complaints") or []):
+        if not isinstance(cp, dict):
+            continue
+        cid = str(cp.get("id") or "")
+        prev = existing_complaints.get(cid)
+        if prev:
+            is_owner = str(prev.get("employeeCode") or "").strip().upper() == caller_code
+            is_public = str(prev.get("visibility") or "").upper() == "PUBLIC"
+            if not (is_owner or is_public):
+                continue
+            prev_comments = prev.get("comments") or []
+            new_comments = [
+                {**c, "role": "EMPLOYEE", "isInternal": False}
+                for c in (cp.get("comments") or [])[len(prev_comments):]
+                if isinstance(c, dict) and str(c.get("text") or "").strip()
+            ]
+            cp = {**prev, "comments": [*prev_comments, *new_comments]}
+        else:
+            if str(cp.get("employeeCode") or "").strip().upper() != caller_code:
+                continue
+            cp = {
+                **cp,
+                "status": "OPEN",
+                "comments": [
+                    {**c, "role": "EMPLOYEE", "isInternal": False}
+                    for c in (cp.get("comments") or [])
+                    if isinstance(c, dict)
+                ],
+            }
+        guarded_complaints.append(cp)
+    incoming["complaints"] = guarded_complaints
 
     existing_advances = {str(a.get("id")): a for a in (current_store.get("advances") or []) if isinstance(a, dict) and a.get("id")}
     guarded_adv = []
@@ -1530,41 +1570,16 @@ async def sync_login(payload: SyncLoginPayload):
                 },
             }
 
-        # Employee credential check
-        def _is_standard_emp_pass(emp_code_val: str, phone_val: str) -> bool:
-            if input_pass.lower() in ("emp@2026", "1234", "123456", "emp123", "admin123"):
-                return True
-            if emp_code_val and input_pass.lower() == emp_code_val.lower():
-                return True
-            if phone_val and len(phone_val) >= 4 and len(input_pass) >= 4 and input_pass[-4:] == phone_val[-4:]:
-                return True
-            return False
-
+        # Strict employee credential check (no hardcoded backdoor PINs/codes/phone digits)
         emp_record = None
-        if matched:
+        if matched and str(matched.get("status") or "Active").strip().lower() != "inactive":
             valid_pass = str(matched.get("initialPassword") or "Emp@2026").strip()
-            norm_input = input_pass.replace("@", "").replace("#", "").replace(" ", "").lower()
-            norm_valid = valid_pass.replace("@", "").replace("#", "").replace(" ", "").lower()
-            if (
-                input_pass == valid_pass
-                or input_pass.lower() == valid_pass.lower()
-                or norm_input == norm_valid
-                or _is_standard_emp_pass(str(matched.get("code") or ""), str(matched.get("phone") or ""))
-            ):
+            if input_pass == valid_pass:
                 emp_record = {
                     "id": str(matched.get("id") or ""),
                     "code": str(matched.get("code") or "").strip().upper(),
                     "name": str(matched.get("name") or ""),
                     "email": str(matched.get("email") or ""),
-                }
-        elif (clean_input_id.startswith("e") or clean_input_id.startswith("emp") or (clean_input_id.isdigit() and len(clean_input_id) <= 3)):
-            if _is_standard_emp_pass("", ""):
-                code_up = input_id.upper()
-                emp_record = {
-                    "id": f"emp-{clean_input_id}",
-                    "code": code_up,
-                    "name": f"Staff Member ({code_up})",
-                    "email": f"{clean_input_id}@crm.com",
                 }
 
         if not emp_record:
@@ -1623,6 +1638,64 @@ async def sync_login(payload: SyncLoginPayload):
                 "sessionId": session_id,
             },
         }
+
+
+class SyncChangePasswordPayload(BaseModel):
+    currentPassword: str
+    newPassword: str
+
+
+@router.post("/change-password")
+async def sync_change_password(payload: SyncChangePasswordPayload, request: Request):
+    """Updates an authenticated employee's or admin's password in the persistent sync store."""
+    global _store_version, _store_updated_at
+    actor = await get_sync_actor(request)
+    caller_code = (actor.get("code") or "").strip().upper()
+    cur_pw = (payload.currentPassword or "").strip()
+    new_pw = (payload.newPassword or "").strip()
+
+    if len(new_pw) < 6:
+        raise HTTPException(status_code=400, detail="New password must be at least 6 characters long")
+    if cur_pw == new_pw:
+        raise HTTPException(status_code=400, detail="New password must be different from current password")
+
+    async with _store_lock:
+        await _ensure_store_loaded()
+        employees = _store_cache.get("employees") or []
+        target_emp = next(
+            (e for e in employees if isinstance(e, dict) and str(e.get("code") or "").strip().upper() == caller_code),
+            None,
+        )
+        if not target_emp:
+            raise HTTPException(status_code=404, detail="Employee record not found")
+
+        stored_pw = str(target_emp.get("initialPassword") or ("admin123" if actor.get("role") == "ADMIN" else "Emp@2026")).strip()
+        if cur_pw != stored_pw:
+            raise HTTPException(status_code=401, detail="Current password is incorrect")
+
+        target_emp["initialPassword"] = new_pw
+        now_iso = datetime.now(timezone.utc).isoformat()
+        _store_cache.setdefault("auditLogs", []).insert(0, {
+            "id": f"aud-pw-{int(time.time() * 1000)}",
+            "actor": caller_code,
+            "category": "AUTH",
+            "action": "CHANGE_PASSWORD",
+            "entity": caller_code,
+            "entityType": "Employee",
+            "entityId": caller_code,
+            "before": {"initialPassword": "***REDACTED***"},
+            "after": {"initialPassword": "***REDACTED***"},
+            "ip": request.client.host if request.client else "unknown",
+            "details": f"Account password updated by {caller_code}.",
+            "timestamp": datetime.now().strftime("%b %d, %Y %I:%M %p"),
+            "createdAt": now_iso,
+        })
+        _store_version += 1
+        _store_updated_at = now_iso
+        _save_store_to_disk()
+        await save_store_to_postgres()
+
+    return {"status": "ok", "message": "Password updated successfully"}
 
 
 @router.get("/db-status")

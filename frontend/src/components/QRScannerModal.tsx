@@ -18,6 +18,7 @@ export function QRScannerModal({ isOpen, onClose, onScanSuccess }: QRScannerModa
 
   const [hasCameraPermission, setHasCameraPermission] = useState<boolean | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [scannedResult, setScannedResult] = useState<string | null>(null);
   const [facingMode, setFacingMode] = useState<"environment" | "user">("environment");
 
@@ -130,6 +131,8 @@ export function QRScannerModal({ isOpen, onClose, onScanSuccess }: QRScannerModa
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setUploadError(null);
+    e.target.value = "";
 
     const reader = new FileReader();
     reader.onload = (ev) => {
@@ -153,12 +156,13 @@ export function QRScannerModal({ isOpen, onClose, onScanSuccess }: QRScannerModa
             }
           } catch {}
           setScannedResult(parsedToken);
+          setUploadError(null);
           setTimeout(() => {
             onScanSuccess(parsedToken);
             onClose();
           }, 500);
         } else {
-          alert("QR Code not recognized in the uploaded image. Please try again.");
+          setUploadError("QR Code not recognized in the uploaded image. Please try again.");
         }
       };
       img.src = ev.target?.result as string;
@@ -251,6 +255,12 @@ export function QRScannerModal({ isOpen, onClose, onScanSuccess }: QRScannerModa
         </div>
 
         {/* Action Controls */}
+        {uploadError && (
+          <div className="bg-amber-950/70 border border-amber-500/40 text-amber-200 px-3 py-2 rounded-xl text-[11px] font-medium flex items-center gap-2">
+            <AlertTriangle size={14} className="text-amber-400 shrink-0" />
+            <span>{uploadError}</span>
+          </div>
+        )}
         <div className="flex items-center justify-between gap-2 pt-1">
           <button
             type="button"

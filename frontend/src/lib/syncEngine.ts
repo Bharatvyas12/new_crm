@@ -8,6 +8,11 @@ const VERSION_KEY = "wcrm_store_version_v5";
 const UPDATED_AT_KEY = "wcrm_store_updated_at_v5";
 const SYNC_TOKEN_KEY = "wcrm_sync_token";
 let isSyncing = false;
+let hasCompletedCloudPull = false;
+let lastPushSucceeded = true;
+
+export const hasCloudSyncedThisSession = (): boolean => hasCompletedCloudPull;
+export const isSyncOfflineOrPending = (): boolean => !isCloudOnline || !lastPushSucceeded;
 
 export const getSyncToken = (): string | null => {
   if (typeof window === "undefined") return null;
@@ -195,6 +200,10 @@ export const pushStoreToCloud = async (
 
     if (response.ok) {
       isCloudOnline = true;
+      lastPushSucceeded = true;
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("wcrm_sync_health"));
+      }
       const result = await response.json();
       if (result.version) {
         setLocalStoreVersion(result.version);
@@ -225,6 +234,11 @@ export const pushStoreToCloud = async (
     }
   } catch (err) {
     console.debug("[SyncEngine] Push to cloud error:", err);
+    isCloudOnline = false;
+  }
+  lastPushSucceeded = false;
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("wcrm_sync_health"));
   }
   return false;
 };
@@ -312,6 +326,11 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
 
     if (response.ok) {
       isCloudOnline = true;
+      hasCompletedCloudPull = true;
+      lastPushSucceeded = true;
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("wcrm_sync_health"));
+      }
       const payload = await response.json();
       if (
         payload.data &&
@@ -759,6 +778,26 @@ export const syncLogin = async (params: {
     };
   } catch {
     return { ok: false, networkError: true, message: "Unable to connect to authentication server." };
+  }
+};
+
+export const changePasswordViaSync = async (params: {
+  currentPassword: string;
+  newPassword: string;
+}): Promise<{ ok: boolean; error?: string }> => {
+  try {
+    const res = await fetch(`${getApiBaseUrl()}/sync/change-password`, {
+      method: "POST",
+      headers: getSyncHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(params),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, error: typeof body?.detail === "string" ? body.detail : "Failed to update password." };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: "Network error communicating with server." };
   }
 };
 

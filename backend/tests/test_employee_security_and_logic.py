@@ -414,3 +414,132 @@ async def test_tasks_requires_evidence_and_multi_assignee_and_leaves_and_complai
     e_res1 = await ledger_svc._create_ledger_entry(e1, "BONUS", Decimal("0.10"), "B1", user_admin)
     e_res2 = await ledger_svc._create_ledger_entry(e1, "BONUS", Decimal("0.20"), "B2", user_admin)
     assert float(e_res2.running_balance) == pytest.approx(0.30, abs=1e-9)
+
+
+def test_sync_backdoors_removed_change_password_and_employee_self_actions(isolated_sync_http):
+    client, store = isolated_sync_http
+
+    # 1. Weak/backdoor passwords for E001 (phone ends in 7626) MUST all be rejected
+    for weak_pw in ("1234", "123456", "emp123", "e001", "7626"):
+        bad = client.post(
+            "/api/v1/sync/login",
+            json={"identifier": "E001", "password": weak_pw, "deviceName": "Test Phone"},
+        )
+        assert bad.status_code == 401, f"Backdoor password {weak_pw!r} was accepted!"
+
+    # 2. Valid initial password succeeds
+    ok = client.post(
+        "/api/v1/sync/login",
+        json={"identifier": "E001", "password": "Emp@2026", "deviceName": "Phone 1"},
+    )
+    assert ok.status_code == 200
+    emp_token = ok.json()["syncToken"]
+    emp_sid = ok.json()["sessionId"]
+
+    # 3. Change password validates current password & length
+    wrong_cur = client.post(
+        "/api/v1/sync/change-password",
+        headers={"X-Sync-Token": emp_token},
+        json={"currentPassword": "WrongPassword", "newPassword": "NewPass@99"},
+    )
+    assert wrong_cur.status_code == 401
+
+    short_new = client.post(
+        "/api/v1/sync/change-password",
+        headers={"X-Sync-Token": emp_token},
+        json={"currentPassword": "Emp@2026", "newPassword": "123"},
+    )
+    assert short_new.status_code == 400
+
+    # Valid password change updates stored password cleanly
+    changed = client.post(
+        "/api/v1/sync/change-password",
+        headers={"X-Sync-Token": emp_token},
+        json={"currentPassword": "Emp@2026", "newPassword": "NewPass@99"},
+    )
+    assert changed.status_code == 200
+    assert changed.json()["status"] == "ok"
+
+    # Release lock then verify old password fails and new password succeeds
+    assert client.post(
+        "/api/v1/sync/session/release",
+        headers={"X-Sync-Token": emp_token},
+        json={"employeeCode": "E001", "sessionId": emp_sid},
+    ).status_code == 200
+
+    assert client.post(
+        "/api/v1/sync/login",
+        json={"identifier": "E001", "password": "Emp@2026", "deviceName": "Phone 2"},
+    ).status_code == 401
+
+    relogin = client.post(
+        "/api/v1/sync/login",
+        json={"identifier": "E001", "password": "NewPass@99", "deviceName": "Phone 2"},
+    )
+    assert relogin.status_code == 200
+    emp_token = relogin.json()["syncToken"]
+
+    # 4. Employee self-actions in POST /sync/store: cancel own PENDING leave + reply on PUBLIC complaint
+    store["leaves"] = [
+        {"id": "lv-e1", "employeeCode": "E001", "leaveType": "Casual Leave", "days": 1, "status": "PENDING"},
+        {"id": "lv-e2", "employeeCode": "E002", "leaveType": "Casual Leave", "days": 1, "status": "PENDING"},
+    ]
+    store["complaints"] = [
+        {
+            "id": "cmp-e1-pub",
+            "employeeCode": "E002",
+            "visibility": "PUBLIC",
+            "subject": "Drinking Water",
+            "status": "OPEN",
+            "comments": [{"author": "Admin", "role": "ADMIN", "text": "Checking", "time": "Now", "isInternal": False}],
+        }
+    ]
+
+    # Cancelling own PENDING leave + posting EMPLOYEE reply is allowed
+    push_ok = client.post(
+        "/api/v1/sync/store",
+        headers={"X-Sync-Token": emp_token},
+        json={
+            "data": {
+                "leaves": [
+                    {"id": "lv-e1", "employeeCode": "E001", "leaveType": "Casual Leave", "days": 1, "status": "CANCELLED"},
+                ],
+                "complaints": [
+                    {
+                        "id": "cmp-e1-pub",
+                        "employeeCode": "E002",
+                        "visibility": "PUBLIC",
+                        "subject": "Drinking Water",
+                        "status": "OPEN",
+                        "comments": [
+                            {"author": "Admin", "role": "ADMIN", "text": "Checking", "time": "Now", "isInternal": False},
+                            {"author": "Bharat vyas", "role": "EMPLOYEE", "text": "Thank you!", "time": "Now", "isInternal": False},
+                        ],
+                    }
+                ],
+            }
+        },
+    )
+    assert push_ok.status_code == 200
+    assert any(c.get("text") == "Thank you!" for c in sync._store_cache["complaints"][0]["comments"])
+    lv1 = next(l for l in sync._store_cache["leaves"] if l["id"] == "lv-e1")
+    assert lv1["status"] == "CANCELLED"
+
+    # Self-approving own PENDING or CANCELLED leave is silently clamped back to previous server status
+    sync._store_cache["leaves"].append(
+        {"id": "lv-e1-p2", "employeeCode": "E001", "leaveType": "Casual Leave", "days": 1, "status": "PENDING"}
+    )
+    clamp_approve = client.post(
+        "/api/v1/sync/store",
+        headers={"X-Sync-Token": emp_token},
+        json={
+            "data": {
+                "leaves": [
+                    {"id": "lv-e1-p2", "employeeCode": "E001", "leaveType": "Casual Leave", "days": 1, "status": "APPROVED"},
+                ],
+            }
+        },
+    )
+    assert clamp_approve.status_code == 200
+    lv_p2 = next(l for l in sync._store_cache["leaves"] if l["id"] == "lv-e1-p2")
+    assert lv_p2["status"] == "PENDING"

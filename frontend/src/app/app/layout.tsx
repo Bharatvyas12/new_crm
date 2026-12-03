@@ -3,12 +3,40 @@
 import React, { useEffect, useState, useRef } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { Home, Clock, CheckSquare, Package, Bell, Calendar } from "lucide-react";
+import {
+  Home,
+  Clock,
+  CheckSquare,
+  Package,
+  LayoutGrid,
+  RefreshCw,
+  Calendar,
+  AlertTriangle,
+  Wallet,
+  LogOut,
+  WifiOff,
+  X,
+  ChevronRight,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useLanguage } from "@/lib/i18n";
 import { useAuth } from "@/lib/hooks/use-auth";
-import { getCRMStore, subscribeToCRMStore } from "@/lib/store";
-import { pullStoreFromCloud, respondEmployeeLocationPing } from "@/lib/syncEngine";
+import {
+  getCRMStore,
+  subscribeToCRMStore,
+  isTaskAssignedToEmployee,
+  isShiftForToday,
+} from "@/lib/store";
+import {
+  pullStoreFromCloud,
+  respondEmployeeLocationPing,
+  forceSyncNow,
+  hasCloudSyncedThisSession,
+  isSyncOfflineOrPending,
+} from "@/lib/syncEngine";
+import { NotificationCenter } from "@/components/NotificationCenter";
+import { LanguageSwitcher } from "@/components/LanguageSwitcher";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import {
   sendSystemPhoneNotification,
   ensureWebPushSubscribed,
@@ -42,7 +70,10 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
 
   const [hasPendingTasks, setHasPendingTasks] = useState(false);
   const [hasUnclaimedOrders, setHasUnclaimedOrders] = useState(false);
-  const lastReminderRef = useRef<number>(0);
+  const [showServicesSheet, setShowServicesSheet] = useState(false);
+  const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
+  const [syncOffline, setSyncOffline] = useState(false);
+  const [isManualSyncing, setIsManualSyncing] = useState(false);
   const respondedLocReqRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -51,14 +82,25 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
     }
   }, [user, isLoading, router]);
 
-  // Ensure continuous cross-device cloud sync on employee mobile phones
   useEffect(() => {
     if (typeof window !== "undefined") {
       import("@/lib/syncEngine").then((mod) => mod.initCloudSync());
     }
+    const updateHealth = () => {
+      setSyncOffline(isSyncOfflineOrPending() || (typeof navigator !== "undefined" && !navigator.onLine));
+    };
+    updateHealth();
+    window.addEventListener("wcrm_sync_health", updateHealth);
+    window.addEventListener("online", updateHealth);
+    window.addEventListener("offline", updateHealth);
+    return () => {
+      window.removeEventListener("wcrm_sync_health", updateHealth);
+      window.removeEventListener("online", updateHealth);
+      window.removeEventListener("offline", updateHealth);
+    };
   }, []);
 
-  // Single Device Session Lock Listener (Auto-logout if session claimed elsewhere or unlocked by Admin)
+  // Single Device Session Lock Listener (Only runs admin-unlock check after cloud pull completes)
   useEffect(() => {
     if (!user || user.role === "ADMIN") return;
     const empCode = (user.employee_id || user.id || "").trim().toUpperCase();
@@ -77,7 +119,8 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
         activeSession && localSessionId && activeSession.sessionId !== localSessionId
       );
       const unlockedByAdmin = Boolean(
-        localSessionId &&
+        hasCloudSyncedThisSession() &&
+          localSessionId &&
           verifiedLock === localSessionId &&
           store.activeSessions &&
           !activeSession
@@ -146,14 +189,13 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
     return () => unsub();
   }, [user]);
 
-    // Ensure WebPush subscription is active
   useEffect(() => {
     if (user?.employee_id || user?.id) {
       ensureWebPushSubscribed(user.employee_id || user.id);
     }
   }, [user]);
 
-  // Compute live badges and run 5-minute recurring reminder checks
+  // Compute live badges and run independent 5-minute recurring reminder checks per category
   useEffect(() => {
     if (!user) return;
 
@@ -163,100 +205,80 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
     const checkBadgesAndReminders = () => {
       const store = getCRMStore();
 
-      // 1. Task Badge Calculation
-      const pendingTasks = (store.tasks || []).filter((task) => {
-        if (task.status === "Completed") return false;
-        const codeMatch = task.assigneeCode && task.assigneeCode === empCode;
-        const nameMatch =
-          task.assignee &&
-          (task.assignee.toLowerCase() === empName.toLowerCase() ||
-            task.assignee.toLowerCase().includes(empName.toLowerCase()) ||
-            empName.toLowerCase().includes(task.assignee.toLowerCase()));
-        return Boolean(codeMatch || nameMatch);
-      });
+      // 1. Canonical Task Badge Calculation (no substring .includes leaks)
+      const pendingTasks = (store.tasks || []).filter(
+        (task) => task.status !== "Completed" && isTaskAssignedToEmployee(task, empCode, empName)
+      );
       setHasPendingTasks(pendingTasks.length > 0);
 
       // 2. Order Badge Calculation (unclaimed broadcast orders in pool)
       const poolOrders = (store.orders || []).filter((o) => o.status === "Broadcasted" && !o.isDeleted);
       setHasUnclaimedOrders(poolOrders.length > 0);
 
-      // 3. 5-Minute Recurring Reminder Engine
+      // 3. Independent 5-minute reminder cooldowns so orders do not starve tasks
       const nowTs = Date.now();
-      const lastTs = parseInt(localStorage.getItem("wcrm_last_reminder_ts") || "0", 10);
       const fiveMinutesMs = 5 * 60 * 1000;
+      const canNotifyKey = (key: string) => {
+        const last = parseInt(localStorage.getItem(`wcrm_rem_${key}`) || "0", 10);
+        return nowTs - last >= fiveMinutesMs;
+      };
+      const markNotifiedKey = (key: string) => {
+        localStorage.setItem(`wcrm_rem_${key}`, nowTs.toString());
+      };
 
-      if (nowTs - lastTs >= fiveMinutesMs) {
-        const todayStr = new Date().toLocaleDateString("en-US", {
-          month: "short",
-          day: "2-digit",
-          year: "numeric",
-        });
-        const shift = store.activeShifts?.[empCode];
-        const isCheckedIn =
-          shift && shift.date === todayStr && (shift.shiftState === "ACTIVE" || shift.shiftState === "ON_BREAK");
-        const isCompleted = shift && shift.date === todayStr && shift.shiftState === "COMPLETED";
+      const shift = store.activeShifts?.[empCode] || store.activeShifts?.[empCode.toUpperCase()];
+      const shiftToday = Boolean(shift && isShiftForToday(shift));
+      const isCheckedIn = shiftToday && (shift?.shiftState === "ACTIVE" || shift?.shiftState === "ON_BREAK");
+      const isCompleted = shiftToday && shift?.shiftState === "COMPLETED";
 
-        const now = new Date();
-        const currentMinuteOfDay = now.getHours() * 60 + now.getMinutes();
+      const now = new Date();
+      const currentMinuteOfDay = now.getHours() * 60 + now.getMinutes();
+      const shiftStartObj = parseTimeString(store.settings?.shiftStart || "09:00");
+      const shiftEndObj = parseTimeString(store.settings?.shiftEnd || "19:00");
+      const shiftStartMinute = shiftStartObj ? shiftStartObj.hours * 60 + shiftStartObj.minutes : 9 * 60;
+      const shiftEndMinute = shiftEndObj ? shiftEndObj.hours * 60 + shiftEndObj.minutes : 19 * 60;
 
-        const shiftStartObj = parseTimeString(store.settings?.shiftStart || "09:00");
-        const shiftEndObj = parseTimeString(store.settings?.shiftEnd || "19:00");
-
-        const shiftStartMinute = shiftStartObj ? shiftStartObj.hours * 60 + shiftStartObj.minutes : 9 * 60;
-        const shiftEndMinute = shiftEndObj ? shiftEndObj.hours * 60 + shiftEndObj.minutes : 19 * 60;
-
-        let reminderSent = false;
-
-        // Reminder 1: Missing Check-In during shift hours
-        if (currentMinuteOfDay >= shiftStartMinute && currentMinuteOfDay < shiftEndMinute && !isCheckedIn && !isCompleted) {
+      if (currentMinuteOfDay >= shiftStartMinute && currentMinuteOfDay < shiftEndMinute && !isCheckedIn && !isCompleted) {
+        if (canNotifyKey("checkin")) {
           sendSystemPhoneNotification(
             "⏰ Attendance Check-In Reminder",
-            `Your shift started at ${store.settings?.shiftStart || "09:00 AM"}! Please scan shop QR to mark attendance.`,
+            `Shift started at ${store.settings?.shiftStart || "09:00"}. Open app to check in.`,
             "/app/attendance"
           );
-          reminderSent = true;
+          markNotifiedKey("checkin");
         }
-
-        // Reminder 2: Missing Check-Out after shift concluded
-        else if (currentMinuteOfDay >= shiftEndMinute && isCheckedIn) {
+      } else if (currentMinuteOfDay >= shiftEndMinute && isCheckedIn) {
+        if (canNotifyKey("checkout")) {
           sendSystemPhoneNotification(
             "🏁 Shift Concluded - Check Out",
-            `Shift ended at ${store.settings?.shiftEnd || "07:00 PM"}! Please complete your check out.`,
-            "/app/attendance"
+            `Shift ended at ${store.settings?.shiftEnd || "19:00"}. Please complete check out.`,
+            "/app"
           );
-          reminderSent = true;
+          markNotifiedKey("checkout");
         }
+      }
 
-        // Reminder 3: Unclaimed Broadcast Orders in Pool
-        else if (poolOrders.length > 0) {
-          sendSystemPhoneNotification(
-            "📦 New Broadcast Orders Waiting!",
-            `${poolOrders.length} order(s) waiting in open pool. Tap to claim before customer leaves!`,
-            "/app/orders"
-          );
-          reminderSent = true;
-        }
+      if (poolOrders.length > 0 && canNotifyKey("orders")) {
+        sendSystemPhoneNotification(
+          "📦 New Broadcast Orders Waiting!",
+          `${poolOrders.length} order(s) waiting in open pool. Tap to claim!`,
+          "/app/orders"
+        );
+        markNotifiedKey("orders");
+      }
 
-        // Reminder 4: Pending Assigned Tasks
-        else if (pendingTasks.length > 0) {
-          sendSystemPhoneNotification(
-            "📋 Pending Tasks Reminder",
-            `You have ${pendingTasks.length} pending task(s) assigned. Please submit evidence upon completion.`,
-            "/app/tasks"
-          );
-          reminderSent = true;
-        }
-
-        if (reminderSent) {
-          localStorage.setItem("wcrm_last_reminder_ts", nowTs.toString());
-          lastReminderRef.current = nowTs;
-        }
+      if (pendingTasks.length > 0 && canNotifyKey("tasks")) {
+        sendSystemPhoneNotification(
+          "📋 Pending Tasks Reminder",
+          `You have ${pendingTasks.length} pending task(s) assigned. Tap to review.`,
+          "/app/tasks"
+        );
+        markNotifiedKey("tasks");
       }
     };
 
     checkBadgesAndReminders();
     const unsub = subscribeToCRMStore(checkBadgesAndReminders);
-    // Interval runs every 30 seconds to check badges and 5-min reminders accurately
     const interval = setInterval(checkBadgesAndReminders, 30000);
 
     return () => {
@@ -264,6 +286,13 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
       clearInterval(interval);
     };
   }, [user]);
+
+  const handleManualSync = async () => {
+    setIsManualSyncing(true);
+    const ok = await forceSyncNow();
+    setSyncOffline(!ok);
+    setIsManualSyncing(false);
+  };
 
   if (isLoading) {
     return (
@@ -277,10 +306,61 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
     return null;
   }
 
+  const isServicesRoute =
+    pathname.startsWith("/app/leaves") ||
+    pathname.startsWith("/app/complaints") ||
+    pathname.startsWith("/app/payroll");
+
   return (
     <div className="min-h-screen bg-[#f8fafc] text-slate-900 flex flex-col font-sans relative overflow-x-hidden">
+      {/* Sticky App Header across ALL Employee pages with 40px+ touch targets */}
+      <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80">
+        <div className="max-w-lg mx-auto px-3.5 sm:px-5 h-14 flex items-center justify-between gap-2">
+          <Link href="/app" className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-700 text-white font-extrabold flex items-center justify-center text-sm shrink-0 shadow-2xs">
+              {(user.full_name || user.name || "S").charAt(0).toUpperCase()}
+            </div>
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-slate-900 truncate">
+                {user.full_name || user.name || "Staff"}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span className="text-[10px] font-mono font-bold text-slate-500">
+                  {user.employee_id || "STAFF"}
+                </span>
+                {syncOffline ? (
+                  <span className="inline-flex items-center gap-0.5 text-[9px] font-bold text-amber-800 bg-amber-100 border border-amber-300 px-1.5 py-0.2 rounded-full">
+                    <WifiOff size={9} />
+                    {lang === "hi" ? "ऑफलाइन" : "Sync Pending"}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-[9px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded-full">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                    {lang === "hi" ? "लाइव" : "Synced"}
+                  </span>
+                )}
+              </div>
+            </div>
+          </Link>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleManualSync}
+              aria-label={lang === "hi" ? "क्लाउड सिंक करें" : "Sync with cloud"}
+              className="w-10 h-10 rounded-xl bg-blue-50 hover:bg-blue-100 border border-blue-200 text-[#1a73e8] flex items-center justify-center transition-all cursor-pointer"
+              title={lang === "hi" ? "सिंक करें" : "Sync Now"}
+            >
+              <RefreshCw size={16} className={isManualSyncing ? "animate-spin" : ""} />
+            </button>
+            <NotificationCenter isEmployee={true} />
+            <LanguageSwitcher />
+          </div>
+        </div>
+      </header>
+
       {/* Main Page Area with comfortable bottom padding so all cards scroll above nav */}
-      <main className="flex-1 max-w-lg w-full mx-auto p-4 sm:p-6 pb-36">
+      <main className="flex-1 max-w-lg w-full mx-auto p-4 sm:p-5 pb-28">
         {children}
         <div className="pt-8 pb-4 text-center space-y-1">
           <p className="text-xs text-slate-400">© 2026 Mahesh Enterprises</p>
@@ -290,9 +370,9 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
         </div>
       </main>
 
-      {/* Persistent Bottom Navigation Bar */}
-      <nav className="fixed bottom-0 inset-x-0 bg-white/95 backdrop-blur-md border-t border-slate-200 z-50 max-w-lg mx-auto shadow-lg">
-        <div className="flex items-center justify-around h-16 px-2">
+      {/* Persistent 5-Tab Bottom Navigation Bar */}
+      <nav className="fixed bottom-0 inset-x-0 bg-white/95 backdrop-blur-md border-t border-slate-200 z-40 max-w-lg mx-auto shadow-lg">
+        <div className="flex items-center justify-around h-16 px-1">
           {employeeNav.map((item) => {
             const isActive = pathname === item.href;
             const Icon = item.icon;
@@ -305,24 +385,170 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
                 key={item.href}
                 href={item.href}
                 className={cn(
-                  "flex flex-col items-center justify-center flex-1 py-1 transition-colors text-center cursor-pointer relative",
-                  isActive
-                    ? "text-[#1a73e8] font-bold"
-                    : "text-slate-500 hover:text-slate-900"
+                  "flex flex-col items-center justify-center flex-1 py-1.5 min-h-[44px] transition-colors text-center cursor-pointer relative",
+                  isActive ? "text-[#1a73e8] font-bold" : "text-slate-500 hover:text-slate-900"
                 )}
               >
                 <div className="relative">
-                  <Icon size={22} className={cn("mb-0.5", isActive && "stroke-[2.5px]")} />
+                  <Icon size={21} className={cn("mb-0.5", isActive && "stroke-[2.5px]")} />
                   {hasBadge && (
                     <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-red-500 border-2 border-white rounded-full animate-pulse shadow-xs" />
                   )}
                 </div>
-                <span className="text-xs leading-tight font-medium">{t(item.labelKey, item.defaultLabel)}</span>
+                <span className="text-[11px] leading-tight font-medium">{t(item.labelKey, item.defaultLabel)}</span>
               </Link>
             );
           })}
+
+          <button
+            type="button"
+            onClick={() => setShowServicesSheet(true)}
+            aria-label={lang === "hi" ? "अन्य सेवाएं" : "More Services"}
+            className={cn(
+              "flex flex-col items-center justify-center flex-1 py-1.5 min-h-[44px] transition-colors text-center cursor-pointer",
+              isServicesRoute || showServicesSheet
+                ? "text-[#1a73e8] font-bold"
+                : "text-slate-500 hover:text-slate-900"
+            )}
+          >
+            <LayoutGrid size={21} className={cn("mb-0.5", isServicesRoute && "stroke-[2.5px]")} />
+            <span className="text-[11px] leading-tight font-medium">
+              {lang === "hi" ? "सेवाएं" : "Services"}
+            </span>
+          </button>
         </div>
       </nav>
+
+      {/* Services Bottom Sheet Drawer (Leaves, Complaints, Salary/Advances/Payslips, Sign Out) */}
+      {showServicesSheet && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-end justify-center animate-in fade-in"
+          onClick={() => setShowServicesSheet(false)}
+        >
+          <div
+            className="bg-white w-full max-w-lg rounded-t-3xl p-5 pb-8 shadow-2xl border-t border-slate-200 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+              <h3 className="text-base font-bold text-slate-900">
+                {lang === "hi" ? "कर्मचारी सेवाएं" : "Staff Services & Account"}
+              </h3>
+              <button
+                type="button"
+                aria-label="Close services menu"
+                onClick={() => setShowServicesSheet(false)}
+                className="w-10 h-10 rounded-full text-slate-500 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <Link
+                href="/app/payroll"
+                onClick={() => setShowServicesSheet(false)}
+                className="flex items-center justify-between p-3.5 rounded-2xl border border-slate-200 hover:border-indigo-300 bg-indigo-50/40 transition-colors"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center">
+                    <Wallet size={18} />
+                  </div>
+                  <div>
+                    <div className="text-sm font-bold text-slate-900">
+                      {lang === "hi" ? "मेरा वेतन, अग्रिम व पेस्लिप" : "My Salary, Advances & Payslips"}
+                    </div>
+                    <div className="text-xs text-slate-500">
+                      {lang === "hi" ? "अग्रिम आवेदन, खाता और मासिक पेस्लिप देखें" : "View advance requests, ledger & monthly payslip"}
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight size={18} className="text-slate-400" />
+              </Link>
+
+              <Link
+                href="/app/leaves"
+                onClick={() => setShowServicesSheet(false)}
+                className="flex items-center justify-between p-3.5 rounded-2xl border border-slate-200 hover:border-blue-300 bg-white transition-colors"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+                    <Calendar size={18} />
+                  </div>
+                  <div>
+                    <div className="text-sm font-bold text-slate-900">
+                      {lang === "hi" ? "छुट्टी आवेदन व बैलेंस" : "Leave Applications & Balance"}
+                    </div>
+                    <div className="text-xs text-slate-500">
+                      {lang === "hi" ? "अवकाश के लिए आवेदन या रद्द करें" : "Apply, view balances or cancel pending leave"}
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight size={18} className="text-slate-400" />
+              </Link>
+
+              <Link
+                href="/app/complaints"
+                onClick={() => setShowServicesSheet(false)}
+                className="flex items-center justify-between p-3.5 rounded-2xl border border-slate-200 hover:border-amber-300 bg-white transition-colors"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
+                    <AlertTriangle size={18} />
+                  </div>
+                  <div>
+                    <div className="text-sm font-bold text-slate-900">
+                      {lang === "hi" ? "सहायता व शिकायतें" : "Helpdesk & Grievances"}
+                    </div>
+                    <div className="text-xs text-slate-500">
+                      {lang === "hi" ? "अपने टिकट देखें और प्रबंधन से बात करें" : "Track your private tickets & reply to updates"}
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight size={18} className="text-slate-400" />
+              </Link>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowServicesSheet(false);
+                  setShowLogoutConfirm(true);
+                }}
+                className="w-full flex items-center justify-between p-3.5 rounded-2xl border border-red-200 bg-red-50/70 hover:bg-red-100 text-red-700 transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-red-100 text-red-700 flex items-center justify-center">
+                    <LogOut size={18} />
+                  </div>
+                  <span className="text-sm font-bold">
+                    {lang === "hi" ? "लॉग आउट (डिवाइस अनलॉक)" : "Sign Out & Release Device"}
+                  </span>
+                </div>
+                <ChevronRight size={18} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={showLogoutConfirm}
+        title={lang === "hi" ? "लॉग आउट की पुष्टि करें" : "Confirm Sign Out"}
+        description={
+          lang === "hi"
+            ? "लॉग आउट करने पर आपका सिंगल-डिवाइस लॉक हट जाएगा और आप किसी अन्य डिवाइस पर लॉगिन कर पाएंगे।"
+            : "Signing out releases your single-device lock so you can sign in on another phone."
+        }
+        confirmLabel={lang === "hi" ? "हाँ, लॉग आउट करें" : "Sign Out"}
+        cancelLabel={lang === "hi" ? "रद्द करें" : "Cancel"}
+        variant="danger"
+        onConfirm={async () => {
+          setShowLogoutConfirm(false);
+          await logout();
+          window.location.href = "/";
+        }}
+        onCancel={() => setShowLogoutConfirm(false)}
+      />
+
       {/* SINGLE DEVICE LOCK TERMINATION MODAL */}
       {sessionTerminated && (
         <div className="fixed inset-0 z-100 bg-black/85 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in">
@@ -336,8 +562,8 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
               </h3>
               <p className="text-xs text-slate-600 mt-2 leading-relaxed">
                 {lang === "hi"
-                  ? "आपका अकाउंट दूसरे मोबाइल पर खोला गया है। यह सेशन बंद कर दिया गया है।"
-                  : "Your account was logged in on another device. This session has been terminated."}
+                  ? "आपका अकाउंट एडमिन द्वारा अनलॉक या दूसरे डिवाइस पर सत्र बदला गया है। कृपया पुनः लॉगिन करें।"
+                  : "Your device session was unlocked by Admin or changed elsewhere. Please log in again."}
               </p>
             </div>
             <button
@@ -349,7 +575,6 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
           </div>
         </div>
       )}
-
     </div>
   );
 }

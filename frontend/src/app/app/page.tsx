@@ -6,38 +6,27 @@ import Link from "next/link";
 import {
   Bell,
   Clock,
-  Briefcase,
-  Package,
   CheckCircle2,
-  MapPin,
   QrCode,
   Camera,
   Coffee,
   LogOut,
   ShieldCheck,
   ChevronRight,
-  ArrowRight,
   X,
   DollarSign,
   User,
   Key,
-  CreditCard,
-  Building,
   Send,
-  Lock,
-  Sparkles,
-  Phone,
-  Mail,
   RefreshCw,
   Smartphone,
   Download,
   AlertTriangle,
+  AlertCircle,
   Calendar,
 } from "lucide-react";
 import { useAuth } from "@/lib/hooks/use-auth";
 import { useLanguage } from "@/lib/i18n";
-import { LanguageSwitcher } from "@/components/LanguageSwitcher";
-import { NotificationCenter } from "@/components/NotificationCenter";
 import { PhoneNotificationBanner } from "@/components/PhoneNotificationBanner";
 import {
   getCRMStore,
@@ -49,14 +38,18 @@ import {
   endBreakInStore,
   checkOutEmployeeInStore,
   getActiveShift,
-  resetShiftForEmployeeInStore,
+  isTaskAssignedToEmployee,
+  isValidShopQrToken,
+  updateEmployeePasswordInStore,
+  EmployeeItem,
+  AdvanceRequest,
 } from "@/lib/store";
+import { pushStoreToCloud, changePasswordViaSync } from "@/lib/syncEngine";
 import { subscribeToWebPush } from "@/lib/phoneNotifications";
-import { pushStoreToCloud } from "@/lib/syncEngine";
 
 export default function EmployeeHomePage() {
   const { user, logout } = useAuth();
-  const { t, lang } = useLanguage();
+  const { lang } = useLanguage();
 
   const employeeName = user?.full_name || user?.name || "Staff";
   const employeeCode = user?.employee_id || "";
@@ -105,12 +98,17 @@ export default function EmployeeHomePage() {
     confirmPassword: "",
   });
   const [isChangingPassword, setIsChangingPassword] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [passwordSaving, setPasswordSaving] = useState(false);
+  const [checkInError, setCheckInError] = useState<string | null>(null);
+  const [correctionError, setCorrectionError] = useState<string | null>(null);
+  const [advanceError, setAdvanceError] = useState<string | null>(null);
 
   // Shift Timing States from Admin Settings
   const [shiftStart, setShiftStart] = useState("09:00");
   const [shiftEnd, setShiftEnd] = useState("19:00");
   const [requiredDailyHours, setRequiredDailyHours] = useState(10);
-  const [currentEmployeeProfile, setCurrentEmployeeProfile] = useState<any>(null);
+  const [currentEmployeeProfile, setCurrentEmployeeProfile] = useState<EmployeeItem | null>(null);
 
   // Dynamic counts from store
   const [openTasksCount, setOpenTasksCount] = useState(0);
@@ -128,18 +126,11 @@ export default function EmployeeHomePage() {
     const broadcastedOrders = (store.orders || []).filter((o) => o.status === "Broadcasted").length;
     setAvailableOrdersCount(broadcastedOrders);
 
-    // Filter tasks strictly assigned to current employee
+    // Filter tasks strictly assigned to current employee (canonical code check, no substring leaks)
     const normCode = (employeeCode || "").trim().toUpperCase();
-    const normName = (employeeName || "").trim().toLowerCase();
-    const assignedTasks = (store.tasks || []).filter((t) => {
-      if (t.status === "Completed") return false;
-      const tCode = (t.assigneeCode || "").trim().toUpperCase();
-      const tAssignee = (t.assignee || "").trim().toLowerCase();
-      if (normCode && tCode && tCode === normCode) return true;
-      if (normName && (tAssignee === normName || tAssignee === "all" || tAssignee === "all employees")) return true;
-      if (normName.length >= 3 && tAssignee.length >= 3 && (tAssignee.includes(normName) || normName.includes(tAssignee))) return true;
-      return false;
-    }).length;
+    const assignedTasks = (store.tasks || []).filter(
+      (t) => t.status !== "Completed" && isTaskAssignedToEmployee(t, normCode, employeeName)
+    ).length;
     setOpenTasksCount(assignedTasks);
 
     // Find profile of logged-in employee from store
@@ -190,7 +181,7 @@ export default function EmployeeHomePage() {
   };
 
   useEffect(() => {
-    loadStoreData();
+    void Promise.resolve().then(loadStoreData);
     const unsubscribe = subscribeToCRMStore(loadStoreData);
     if (employeeCode) {
       subscribeToWebPush(employeeCode);
@@ -205,7 +196,7 @@ export default function EmployeeHomePage() {
 
   // Real-world timestamp ticking timer (resilient to app close, lockscreen, background tab)
   useEffect(() => {
-    let interval: any = null;
+    let interval: ReturnType<typeof setInterval> | null = null;
     if (shiftState === "ACTIVE" || shiftState === "ON_BREAK") {
       interval = setInterval(() => {
         const effectiveCode = currentEmployeeProfile?.code || employeeCode;
@@ -230,7 +221,9 @@ export default function EmployeeHomePage() {
         }
       }, 1000);
     }
-    return () => clearInterval(interval);
+    return () => {
+      if (interval) clearInterval(interval);
+    };
   }, [shiftState, employeeCode]);
 
   const formatHoursMinutes = (secs: number) => {
@@ -314,16 +307,24 @@ export default function EmployeeHomePage() {
   };
 
   const handleOpenCheckIn = () => {
+    setCheckInError(null);
+    setQrInput("");
     setShowCheckInModal(true);
     fetchAndVerifyLocation();
   };
 
-  const handleConfirmCheckIn = () => {
-    const isQrValid = qrInput.trim().toUpperCase() === "SHOP-CTR-9921" || qrInput.trim().length >= 4;
+  const handleConfirmCheckIn = async () => {
+    setCheckInError(null);
+    const trimmedQr = qrInput.trim();
+    const isQrValid = isValidShopQrToken(trimmedQr);
     const isGpsValid = gpsState === "VERIFIED" && distanceMeters !== null && distanceMeters <= settingsGeofenceRadius;
 
     if (!isQrValid && !isGpsValid) {
-      alert(`⚠️ चेक-इन सत्यापन आवश्यक है!\n\nदुकान परिसर में उपस्थित होकर 'Auto-Fill Token' बटन पर क्लिक करें या GPS री-चेक करें।`);
+      setCheckInError(
+        lang === "hi"
+          ? "सत्यापन आवश्यक है: कृपया दुकान परिसर में GPS सत्यापित करें या लाइव दुकान QR कोड स्कैन करें।"
+          : "Verification required: Either verify live GPS inside shop geofence or scan the live rotating Shop QR."
+      );
       return;
     }
 
@@ -344,62 +345,70 @@ export default function EmployeeHomePage() {
     setCheckInTime(shift.checkInTime);
     setSecondsElapsed(1);
     setShowCheckInModal(false);
-    showToast(`✓ Check-In confirmed at ${shift.checkInTime} (${isQrValid ? "Shop Counter Verified" : `GPS Verified: ${distanceMeters}m`})!`);
 
-    // Immediately push live check-in to Cloud DB so Admin Register updates instantly
-    pushStoreToCloud(getCRMStore());
+    const synced = await pushStoreToCloud(getCRMStore());
+    showToast(
+      synced
+        ? `✓ Check-In confirmed at ${shift.checkInTime} (${isQrValid ? "Shop QR Verified" : `GPS Verified: ${distanceMeters}m`})!`
+        : lang === "hi"
+        ? `⚠️ चेक-इन लोकल सहेजा गया (${shift.checkInTime}) — क्लाउड सिंक बाकी है`
+        : `⚠️ Check-in saved offline (${shift.checkInTime}) — Sync Pending`
+    );
   };
 
-  const handleStartBreak = () => {
+  const handleStartBreak = async () => {
     const effectiveCode = currentEmployeeProfile?.code || employeeCode;
     const effectiveName = currentEmployeeProfile?.name || employeeName;
     const success = startBreakInStore(effectiveCode, effectiveName);
     if (success) {
       setShiftState("ON_BREAK");
-      showToast(lang === "hi" ? "ब्रेक शुरू हुआ। ब्रेक टाइमर चालू है।" : "Break started. Break timer ticking.");
-      pushStoreToCloud(getCRMStore());
+      const synced = await pushStoreToCloud(getCRMStore());
+      showToast(
+        synced
+          ? (lang === "hi" ? "ब्रेक शुरू हुआ। ब्रेक टाइमर चालू है।" : "Break started. Break timer ticking.")
+          : (lang === "hi" ? "ब्रेक शुरू (ऑफलाइन — Sync Pending)" : "Break started (Offline — Sync Pending)")
+      );
     } else {
       showToast(lang === "hi" ? "ब्रेक शुरू नहीं हो सका। कृपया पहले चेक-इन करें।" : "Could not start break. Please check in first.");
     }
   };
 
-  const handleEndBreak = () => {
+  const handleEndBreak = async () => {
     const effectiveCode = currentEmployeeProfile?.code || employeeCode;
     const effectiveName = currentEmployeeProfile?.name || employeeName;
     const success = endBreakInStore(effectiveCode, effectiveName);
     if (success) {
       setShiftState("ACTIVE");
-      showToast(lang === "hi" ? "ब्रेक समाप्त हुआ। कार्य पुनः शुरू हुआ।" : "Break ended. Resuming active work shift.");
-      pushStoreToCloud(getCRMStore());
+      const synced = await pushStoreToCloud(getCRMStore());
+      showToast(
+        synced
+          ? (lang === "hi" ? "ब्रेक समाप्त हुआ। कार्य पुनः शुरू हुआ।" : "Break ended. Resuming active work shift.")
+          : (lang === "hi" ? "ब्रेक समाप्त (ऑफलाइन — Sync Pending)" : "Break ended (Offline — Sync Pending)")
+      );
     }
   };
 
-  const handleCheckOut = () => {
+  const handleCheckOut = async () => {
     const effectiveCode = currentEmployeeProfile?.code || employeeCode;
     const effectiveName = currentEmployeeProfile?.name || employeeName;
     const shift = checkOutEmployeeInStore(effectiveCode, effectiveName);
     if (shift) {
       setShiftState("COMPLETED");
       if (shift.checkOutTime) setCheckOutTime(shift.checkOutTime);
-      showToast(`✓ Checked out at ${shift.checkOutTime}. Full day attendance recorded!`);
-      pushStoreToCloud(getCRMStore());
+      const synced = await pushStoreToCloud(getCRMStore());
+      showToast(
+        synced
+          ? `✓ Checked out at ${shift.checkOutTime}. Shift attendance saved!`
+          : `⚠️ Checked out offline (${shift.checkOutTime}) — Sync Pending`
+      );
     }
-  };
-
-  const handleReCheckIn = () => {
-    resetShiftForEmployeeInStore(employeeCode);
-    setShiftState("NOT_STARTED");
-    setCheckInTime("—");
-    setCheckOutTime("—");
-    setSecondsElapsed(0);
-    setBreakSeconds(0);
-    handleOpenCheckIn();
   };
 
   const handleCorrectionSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setCorrectionError(null);
     if (!correctionForm.reason.trim()) {
-      alert("Please provide a reason for the attendance correction");
+      setCorrectionError(lang === "hi" ? "कृपया सुधार का कारण लिखें।" : "Please provide a reason for the attendance correction.");
       return;
     }
     submitCorrectionInStore({
@@ -411,17 +420,20 @@ export default function EmployeeHomePage() {
       reason: correctionForm.reason.trim(),
     });
     setShowCorrectionModal(false);
-    showToast("✓ Attendance correction request submitted to Admin!");
     setCorrectionForm({ requestedTime: "07:00 PM", reason: "" });
-    try {
-      await pushStoreToCloud(getCRMStore());
-    } catch {}
+    const synced = await pushStoreToCloud(getCRMStore());
+    showToast(
+      synced
+        ? (lang === "hi" ? "✓ हाज़िरी सुधार अनुरोध एडमिन को भेजा गया!" : "✓ Attendance correction request submitted to Admin!")
+        : (lang === "hi" ? "⚠️ अनुरोध ऑफलाइन सहेजा गया (Sync Pending)।" : "⚠️ Saved locally — cloud sync pending.")
+    );
   };
 
   const handleAdvanceSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setAdvanceError(null);
     if (!advanceForm.amount || Number(advanceForm.amount) <= 0) {
-      alert("Please enter a valid advance amount");
+      setAdvanceError(lang === "hi" ? "कृपया मान्य अग्रिम राशि दर्ज करें।" : "Please enter a valid advance amount.");
       return;
     }
 
@@ -435,213 +447,102 @@ export default function EmployeeHomePage() {
     });
 
     setShowAdvanceModal(false);
-    showToast(`✓ Salary advance request for ₹${Number(advanceForm.amount).toLocaleString()} forwarded to Admin!`);
+    const amt = Number(advanceForm.amount);
     setAdvanceForm({
       amount: "5000",
       repaymentTerm: "SALARY_DEDUCTION",
       reason: "",
     });
 
-    // Instantly push to Cloud database so Admin panel receives it immediately
-    try {
-      await pushStoreToCloud(getCRMStore());
-    } catch (err) {
-      console.error("Cloud push failed:", err);
-    }
+    const synced = await pushStoreToCloud(getCRMStore());
+    showToast(
+      synced
+        ? `✓ Salary advance request for ₹${amt.toLocaleString()} forwarded to Admin!`
+        : `⚠️ Advance request saved offline (₹${amt.toLocaleString()}) — Sync Pending.`
+    );
   };
 
-  const handlePasswordChange = (e: React.FormEvent) => {
+  const handlePasswordChange = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (passwordForm.newPassword !== passwordForm.confirmPassword) {
-      alert("New password and confirm password do not match!");
+    setPasswordError(null);
+    if (!passwordForm.currentPassword.trim()) {
+      setPasswordError(lang === "hi" ? "कृपया वर्तमान पासवर्ड दर्ज करें।" : "Current password is required.");
       return;
     }
     if (passwordForm.newPassword.length < 6) {
-      alert("Password must be at least 6 characters long");
+      setPasswordError(lang === "hi" ? "नया पासवर्ड कम से कम 6 अक्षरों का होना चाहिए।" : "Password must be at least 6 characters long.");
+      return;
+    }
+    if (passwordForm.newPassword !== passwordForm.confirmPassword) {
+      setPasswordError(lang === "hi" ? "नया पासवर्ड और पुष्टि पासवर्ड मेल नहीं खाते!" : "New password and confirm password do not match!");
       return;
     }
 
+    setPasswordSaving(true);
+    const res = await changePasswordViaSync({
+      currentPassword: passwordForm.currentPassword,
+      newPassword: passwordForm.newPassword,
+    });
+    setPasswordSaving(false);
+
+    if (!res.ok) {
+      setPasswordError(res.error || (lang === "hi" ? "पासवर्ड अपडेट विफल रहा।" : "Failed to update password."));
+      return;
+    }
+
+    updateEmployeePasswordInStore(employeeCode, passwordForm.newPassword);
     setIsChangingPassword(false);
     setPasswordForm({ currentPassword: "", newPassword: "", confirmPassword: "" });
-    showToast("✓ Password updated successfully! Use your new password on next login.");
+    showToast(
+      lang === "hi"
+        ? "✓ पासवर्ड सफलतापूर्वक बदल दिया गया! अगली बार नए पासवर्ड से लॉगिन करें।"
+        : "✓ Password updated successfully! Use your new password on next login."
+    );
   };
 
   return (
     <div className="space-y-6 font-sans pb-12">
       {/* Toast */}
       {toastMessage && (
-        <div className="fixed top-4 inset-x-4 z-50 max-w-md mx-auto bg-slate-900 text-white px-4 py-3 rounded-2xl shadow-2xl border border-slate-700 flex items-center gap-3 animate-in fade-in slide-in-from-top-4">
+        <div className="fixed top-16 inset-x-4 z-50 max-w-md mx-auto bg-slate-900 text-white px-4 py-3 rounded-2xl shadow-2xl border border-slate-700 flex items-center gap-3 animate-in fade-in slide-in-from-top-4">
           <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
           <span className="text-xs font-medium">{toastMessage}</span>
         </div>
       )}
 
-      {/* Top Header Bar with Professional Executive Alignment */}
-      <div className="flex items-center justify-between gap-2 pt-1 pb-1">
-        {/* Left: Avatar & Identity with Guaranteed Single-Line Ellipsis */}
-        <div
+      {/* Compact Greeting Bar (Profile shortcut with dynamic department) */}
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-2xl font-extrabold text-slate-900 tracking-tight truncate">
+            {lang === "hi" ? `नमस्ते, ${firstName}` : `Hello, ${firstName}`}
+          </h1>
+          <p className="text-xs text-slate-500 font-medium truncate">
+            {currentEmployeeProfile?.designation || currentEmployeeProfile?.department || "Operations"} •{" "}
+            {lang === "hi" ? "आज की लाइव शिफ्ट" : "Live Shift & Tasks"}
+          </p>
+        </div>
+
+        <button
+          type="button"
           onClick={() => setShowProfileModal(true)}
-          className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer group"
+          aria-label={lang === "hi" ? "प्रोफ़ाइल व पासवर्ड खोलें" : "Open Profile & Account"}
+          className="w-10 h-10 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 flex items-center justify-center transition-all cursor-pointer shadow-2xs shrink-0"
+          title={lang === "hi" ? "प्रोफ़ाइल" : "Profile"}
         >
-          <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-700 text-white font-extrabold flex items-center justify-center text-sm shadow-xs shrink-0 group-hover:scale-105 transition-transform ring-2 ring-white">
-            {employeeName.charAt(0)}
-          </div>
-          <div className="min-w-0 flex-1">
-            <h2 className="text-sm font-bold text-slate-900 leading-snug group-hover:text-blue-600 transition-colors truncate">
-              {employeeName}
-            </h2>
-            <div className="flex items-center gap-1.5 mt-0.5">
-              <span className="text-[10px] font-mono font-bold bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded border border-slate-200 shrink-0">
-                {employeeCode || "STAFF"}
-              </span>
-              <span className="text-[11px] text-slate-400 truncate">
-                Operations
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* Right: Actions in compact, aligned icons */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            onClick={async () => {
-              const { forceSyncNow } = await import("@/lib/syncEngine");
-              await forceSyncNow();
-              showToast("✓ Live Cloud Synced!");
-            }}
-            className="w-8 h-8 rounded-xl bg-blue-50 hover:bg-blue-100 border border-blue-200 text-[#1a73e8] flex items-center justify-center transition-all cursor-pointer shadow-2xs"
-            title="Sync with cloud"
-          >
-            <RefreshCw size={14} className="text-[#1a73e8]" />
-          </button>
-          <NotificationCenter isEmployee={true} />
-          <LanguageSwitcher />
-          <button
-            onClick={() => setShowProfileModal(true)}
-            className="w-8 h-8 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 flex items-center justify-center transition-all cursor-pointer shadow-2xs"
-            title="Profile"
-          >
-            <User size={15} className="text-slate-700" />
-          </button>
-        </div>
+          <User size={18} className="text-slate-700" />
+        </button>
       </div>
 
-      {/* Primary Phone Notification & Ringtone Setup Banner */}
-      <PhoneNotificationBanner userCode={employeeCode} isEmployee={true} />
-
-      {/* Top Quick Status Row: Open Tasks & Available Orders (Right below Notification Banner) */}
-      <div className="grid grid-cols-2 gap-3">
-        <Link
-          href="/app/tasks"
-          className="bg-white border border-slate-200/90 hover:border-blue-300 rounded-3xl p-4 shadow-xs transition-all block group cursor-pointer"
-        >
-          <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
-            {lang === "hi" ? "खुले कार्य" : "Open Tasks"}
-          </span>
-          <div className="flex items-baseline justify-between mt-2">
-            <span className="text-3xl font-extrabold text-slate-900 font-mono">{openTasksCount}</span>
-            <span className="text-xs text-blue-600 font-bold group-hover:translate-x-0.5 transition-transform">
-              {lang === "hi" ? "देखें →" : "View →"}
-            </span>
-          </div>
-          <p className="text-[11px] text-slate-500 mt-1 truncate">
-            {lang === "hi" ? "आपको सौंपे गए कार्य" : "Assigned to you"}
-          </p>
-        </Link>
-
-        <Link
-          href="/app/orders"
-          className="bg-white border border-slate-200/90 hover:border-blue-300 rounded-3xl p-4 shadow-xs transition-all block group cursor-pointer"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
-              {lang === "hi" ? "उपलब्ध ऑर्डर्स" : "Available Orders"}
-            </span>
-            <span className="text-[10px] bg-blue-50 text-blue-700 font-bold px-1.5 py-0.5 rounded-full">
-              + {lang === "hi" ? "नया" : "New"}
-            </span>
-          </div>
-          <div className="flex items-baseline justify-between mt-2">
-            <span className="text-3xl font-extrabold text-slate-900 font-mono">{availableOrdersCount}</span>
-            <span className="text-xs text-blue-600 font-bold group-hover:translate-x-0.5 transition-transform">
-              {lang === "hi" ? "पूल →" : "Pool →"}
-            </span>
-          </div>
-          <p className="text-[11px] text-slate-500 mt-1 truncate">
-            {lang === "hi" ? "ऑर्डर क्लेम या नया जोड़ें" : "Claim or Broadcast"}
-          </p>
-        </Link>
-      </div>
-
-      {/* Live Reminder Banners */}
-      {availableOrdersCount > 0 && (
-        <Link
-          href="/app/orders"
-          className="p-3.5 bg-red-500/10 border border-red-500/30 rounded-2xl text-xs text-red-700 flex items-center justify-between gap-2 shadow-2xs hover:bg-red-500/15 transition-all group"
-        >
-          <div className="flex items-center gap-2.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-red-600 animate-pulse shrink-0"></span>
-            <div>
-              <span className="font-bold">
-                {lang === "hi"
-                  ? `🚨 ${availableOrdersCount} नए ऑर्डर पूल में क्लेम हेतु उपलब्ध हैं!`
-                  : `🚨 ${availableOrdersCount} unclaimed order(s) waiting in pool!`}
-              </span>
-              <p className="text-[11px] text-red-600/80">
-                {lang === "hi" ? "डिस्पैच शुरू करने के लिए ऑर्डर क्लेम करें।" : "Tap to open available orders pool and claim."}
-              </p>
-            </div>
-          </div>
-          <span className="font-bold text-red-700 group-hover:translate-x-0.5 transition-transform">
-            {lang === "hi" ? "क्लेम करें →" : "Claim →"}
-          </span>
-        </Link>
-      )}
-
-      {openTasksCount > 0 && (
-        <Link
-          href="/app/tasks"
-          className="p-3.5 bg-amber-500/10 border border-amber-500/30 rounded-2xl text-xs text-amber-900 flex items-center justify-between gap-2 shadow-2xs hover:bg-amber-500/15 transition-all group"
-        >
-          <div className="flex items-center gap-2.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-amber-600 animate-pulse shrink-0"></span>
-            <div>
-              <span className="font-bold">
-                {lang === "hi"
-                  ? `⏰ ${openTasksCount} कार्य आपके पूरा करने हेतु लंबित हैं!`
-                  : `⏰ ${openTasksCount} pending task(s) awaiting completion!`}
-              </span>
-              <p className="text-[11px] text-amber-700/80">
-                {lang === "hi" ? "सबूत जमा करने के लिए टास्क सूची खोलें।" : "Tap to review assigned tasks and upload proof."}
-              </p>
-            </div>
-          </div>
-          <span className="font-bold text-amber-800 group-hover:translate-x-0.5 transition-transform">
-            {lang === "hi" ? "देखें →" : "View →"}
-          </span>
-        </Link>
-      )}
-
-      {/* Hero Greeting */}
-      <div className="space-y-0.5">
-        <h1 className="text-3xl font-extrabold text-slate-900 tracking-tight">
-          {lang === "hi" ? `नमस्ते, ${firstName}` : `Hello, ${firstName}`}
-        </h1>
-        <p className="text-sm text-slate-500 font-normal">
-          {lang === "hi" ? "आज का लाइव कार्य और हाज़िरी विवरण।" : "Your day at a glance."}
-        </p>
-      </div>
-
-      {/* Today Attendance Card */}
+      {/* HERO SHIFT & 1-TAP CHECK-IN CARD (Above the fold on 360px screens) */}
       <div className="bg-white border border-slate-200/80 rounded-3xl p-5 sm:p-6 shadow-xs space-y-4">
         <div className="flex items-start justify-between">
           <div>
             <h3 className="text-lg font-bold text-slate-900 leading-none">
-              {lang === "hi" ? "आज की हाज़िरी" : "Today"}
+              {lang === "hi" ? "आज की हाज़िरी" : "Today's Shift"}
             </h3>
-            <p className="text-xs text-slate-400 mt-1">
+            <p className="text-xs text-slate-500 mt-1 tabular-nums">
               {shiftState === "NOT_STARTED"
-                ? (lang === "hi" ? "अभी शुरू नहीं हुई" : "Not classified yet")
+                ? (lang === "hi" ? "अभी चेक-इन नहीं हुआ" : "Not checked in yet")
                 : shiftState === "ON_BREAK"
                 ? (lang === "hi" ? `ब्रेक पर — ${formatHoursMinutes(secondsElapsed)}` : `On Break — ${formatHoursMinutes(secondsElapsed)}`)
                 : shiftState === "COMPLETED"
@@ -656,14 +557,18 @@ export default function EmployeeHomePage() {
                 ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
                 : shiftState === "ACTIVE"
                 ? "bg-blue-50 text-blue-700 border border-blue-200"
+                : shiftState === "ON_BREAK"
+                ? "bg-amber-50 text-amber-700 border border-amber-200"
                 : "bg-red-50 text-red-700 border border-red-200"
             }`}
           >
             {shiftState === "COMPLETED"
-              ? (lang === "hi" ? "पूरा दिन" : "Full Day")
+              ? (lang === "hi" ? "पूरा दिन" : "Completed")
               : shiftState === "ACTIVE"
               ? (lang === "hi" ? "सक्रिय शिफ्ट" : "Active Shift")
-              : (lang === "hi" ? "अपूर्ण" : "Incomplete")}
+              : shiftState === "ON_BREAK"
+              ? (lang === "hi" ? "ब्रेक पर" : "On Break")
+              : (lang === "hi" ? "लंबित" : "Not Started")}
           </span>
         </div>
 
@@ -673,7 +578,7 @@ export default function EmployeeHomePage() {
             <span className="text-[11px] text-slate-400 font-medium block">
               {lang === "hi" ? "प्रथम चेक-इन" : "First check-in"}
             </span>
-            <span className="text-base font-bold text-slate-900 font-mono mt-0.5 block">
+            <span className="text-base font-bold text-slate-900 font-mono tabular-nums mt-0.5 block">
               {checkInTime}
             </span>
           </div>
@@ -681,7 +586,7 @@ export default function EmployeeHomePage() {
             <span className="text-[11px] text-slate-400 font-medium block">
               {lang === "hi" ? "अंतिम चेक-आउट" : "Last check-out"}
             </span>
-            <span className="text-base font-bold text-slate-900 font-mono mt-0.5 block">
+            <span className="text-base font-bold text-slate-900 font-mono tabular-nums mt-0.5 block">
               {checkOutTime}
             </span>
           </div>
@@ -690,14 +595,14 @@ export default function EmployeeHomePage() {
         {/* Progress Bar */}
         <div className="space-y-1.5 pt-1">
           <div className="flex justify-between items-center text-xs">
-            <span className="text-slate-500 font-medium">{lang === "hi" ? "आज" : "Today"}</span>
-            <span className="text-slate-400 text-[11px]">
-              {lang === "hi" ? `${requiredDailyHours} घंटे दैनिक शिफ्ट लक्ष्य` : `${requiredDailyHours}h daily shift target`}
+            <span className="text-slate-500 font-medium">{lang === "hi" ? "आज का कार्य" : "Today's Progress"}</span>
+            <span className="text-slate-400 text-[11px] tabular-nums">
+              {lang === "hi" ? `${requiredDailyHours} घंटे लक्ष्य` : `${requiredDailyHours}h shift target`}
             </span>
           </div>
           <div className="w-full bg-slate-100 rounded-full h-7 overflow-hidden p-0.5 flex items-center relative">
             <div
-              className="bg-[#1a73e8] h-full rounded-full transition-all duration-500 flex items-center justify-start pl-3 text-white text-xs font-semibold"
+              className="bg-[#1a73e8] h-full rounded-full transition-all duration-500 flex items-center justify-start pl-3 text-white text-xs font-semibold tabular-nums"
               style={{ width: `${shiftProgressPercent}%` }}
             >
               <span className="whitespace-nowrap">{formatHoursMinutes(secondsElapsed)}</span>
@@ -705,12 +610,13 @@ export default function EmployeeHomePage() {
           </div>
         </div>
 
-        {/* Action Controls */}
-        <div className="pt-2">
+        {/* Action Controls (44px+ touch targets; no COMPLETED reset bypass) */}
+        <div className="pt-1">
           {shiftState === "NOT_STARTED" && (
             <button
+              type="button"
               onClick={handleOpenCheckIn}
-              className="w-full py-3.5 bg-[#1a73e8] hover:bg-blue-700 text-white rounded-2xl font-bold text-sm shadow-xs transition-all flex items-center justify-center gap-2 cursor-pointer"
+              className="w-full min-h-[48px] py-3.5 bg-[#1a73e8] hover:bg-blue-700 text-white rounded-2xl font-bold text-sm shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99]"
             >
               <Clock size={18} />
               <span>{lang === "hi" ? "चेक-इन करें (GPS / दुकान QR)" : "Check In Now (GPS / Shop QR)"}</span>
@@ -720,15 +626,17 @@ export default function EmployeeHomePage() {
           {shiftState === "ACTIVE" && (
             <div className="grid grid-cols-2 gap-3">
               <button
+                type="button"
                 onClick={handleStartBreak}
-                className="py-3 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-2xl font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                className="min-h-[44px] py-3 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-2xl font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
               >
                 <Coffee size={16} className="text-amber-600" />
                 <span>{lang === "hi" ? "ब्रेक शुरू करें" : "Start Break"}</span>
               </button>
               <button
+                type="button"
                 onClick={handleCheckOut}
-                className="py-3 bg-red-600 hover:bg-red-700 text-white rounded-2xl font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-xs"
+                className="min-h-[44px] py-3 bg-red-600 hover:bg-red-700 text-white rounded-2xl font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-xs"
               >
                 <LogOut size={16} />
                 <span>{lang === "hi" ? "चेक-आउट करें" : "Check Out"}</span>
@@ -738,8 +646,9 @@ export default function EmployeeHomePage() {
 
           {shiftState === "ON_BREAK" && (
             <button
+              type="button"
               onClick={handleEndBreak}
-              className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl font-bold text-sm shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              className="w-full min-h-[48px] py-3.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl font-bold text-sm shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
             >
               <Coffee size={18} />
               <span>{lang === "hi" ? "ब्रेक समाप्त और काम शुरू" : "End Break & Resume Work"}</span>
@@ -747,22 +656,75 @@ export default function EmployeeHomePage() {
           )}
 
           {shiftState === "COMPLETED" && (
-            <div className="space-y-2 pt-1">
-              <div className="text-center py-2.5 text-xs font-bold text-emerald-700 bg-emerald-50 rounded-xl border border-emerald-200 flex items-center justify-center gap-1.5">
-                <CheckCircle2 size={16} /> {lang === "hi" ? "दिन की शिफ्ट पूरी हुई" : "Day Shift Finished"} ({formatHoursMinutes(secondsElapsed)})
-              </div>
-              <button
-                type="button"
-                onClick={handleReCheckIn}
-                className="w-full py-2.5 bg-blue-50 hover:bg-blue-100 border border-blue-200 text-[#1a73e8] rounded-xl font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-2xs"
-              >
-                <RefreshCw size={14} className="text-[#1a73e8]" />
-                <span>{lang === "hi" ? "दोबारा चेक-इन करें / नई शिफ्ट शुरू करें" : "Check In Again / Start New Shift"}</span>
-              </button>
+            <div className="text-center py-3 text-xs font-bold text-emerald-700 bg-emerald-50 rounded-2xl border border-emerald-200 flex items-center justify-center gap-1.5 tabular-nums">
+              <CheckCircle2 size={16} />
+              <span>
+                {lang === "hi" ? "आज की शिफ्ट पूरी हुई" : "Day Shift Completed"} ({formatHoursMinutes(secondsElapsed)})
+              </span>
             </div>
           )}
         </div>
       </div>
+
+      {/* Unified 2-Card Action Row (merges KPIs + live urgency alerts cleanly) */}
+      <div className="grid grid-cols-2 gap-3">
+        <Link
+          href="/app/tasks"
+          className={`bg-white border rounded-3xl p-4 shadow-xs transition-all block group cursor-pointer ${
+            openTasksCount > 0 ? "border-amber-300 ring-1 ring-amber-200/60" : "border-slate-200/90 hover:border-blue-300"
+          }`}
+        >
+          <div className="flex items-center justify-between gap-1">
+            <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider truncate">
+              {lang === "hi" ? "खुले कार्य" : "Open Tasks"}
+            </span>
+            {openTasksCount > 0 && (
+              <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
+            )}
+          </div>
+          <div className="flex items-baseline justify-between mt-2">
+            <span className="text-3xl font-extrabold text-slate-900 font-mono tabular-nums">{openTasksCount}</span>
+            <span className="text-xs text-blue-600 font-bold group-hover:translate-x-0.5 transition-transform">
+              {lang === "hi" ? "देखें →" : "View →"}
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-500 mt-1 truncate">
+            {openTasksCount > 0
+              ? (lang === "hi" ? "लंबित कार्य पूरा करें" : "Pending action")
+              : (lang === "hi" ? "आपको सौंपे गए कार्य" : "All caught up")}
+          </p>
+        </Link>
+
+        <Link
+          href="/app/orders"
+          className={`bg-white border rounded-3xl p-4 shadow-xs transition-all block group cursor-pointer ${
+            availableOrdersCount > 0 ? "border-red-300 ring-1 ring-red-200/60" : "border-slate-200/90 hover:border-blue-300"
+          }`}
+        >
+          <div className="flex items-center justify-between gap-1">
+            <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider truncate">
+              {lang === "hi" ? "उपलब्ध ऑर्डर्स" : "Order Pool"}
+            </span>
+            {availableOrdersCount > 0 && (
+              <span className="text-[10px] bg-red-100 text-red-700 font-bold px-1.5 py-0.5 rounded-full animate-pulse shrink-0">
+                {lang === "hi" ? "नया" : "Live"}
+              </span>
+            )}
+          </div>
+          <div className="flex items-baseline justify-between mt-2">
+            <span className="text-3xl font-extrabold text-slate-900 font-mono tabular-nums">{availableOrdersCount}</span>
+            <span className="text-xs text-blue-600 font-bold group-hover:translate-x-0.5 transition-transform">
+              {lang === "hi" ? "पूल →" : "Claim →"}
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-500 mt-1 truncate">
+            {lang === "hi" ? "ऑर्डर क्लेम या नया जोड़ें" : "Claim or broadcast"}
+          </p>
+        </Link>
+      </div>
+
+      {/* Compact Notification & Ringtone Pill */}
+      <PhoneNotificationBanner userCode={employeeCode} isEmployee={true} />
 
       {/* Yellow Warning Card */}
       <div className="bg-amber-50/70 border border-amber-200/80 rounded-3xl p-5 space-y-3">
@@ -843,26 +805,27 @@ export default function EmployeeHomePage() {
           </Link>
         </div>
 
-        {/* Salary Advance Quick Row */}
-        <div className="bg-gradient-to-r from-indigo-50/60 via-purple-50/40 to-slate-50 border border-indigo-100/80 rounded-2xl p-3.5 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold shadow-xs shrink-0">
+        {/* Salary Advance & Payslips Quick Row */}
+        <div className="bg-gradient-to-r from-indigo-50/70 via-purple-50/40 to-slate-50 border border-indigo-100/80 rounded-2xl p-3.5 flex items-center justify-between gap-2">
+          <Link href="/app/payroll" className="flex items-center gap-2.5 min-w-0 flex-1 group">
+            <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold shadow-xs shrink-0">
               <DollarSign className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <h5 className="text-xs font-bold text-slate-900 truncate">
-                {lang === "hi" ? "वेतन अग्रिम (Salary Advance)" : "Salary Advance Request"}
+              <h5 className="text-xs font-bold text-slate-900 group-hover:text-indigo-700 truncate">
+                {lang === "hi" ? "वेतन अग्रिम व पेस्लिप" : "Salary, Advances & Payslip"}
               </h5>
               <p className="text-[11px] text-slate-500 truncate">
-                {lang === "hi" ? "आपातकालीन व्यय हेतु अग्रिम आवेदन" : "Request emergency advance from salary"}
+                {lang === "hi" ? "स्थिति, खाता और मासिक स्लिप देखें" : "View advance status & monthly payslip"}
               </p>
             </div>
-          </div>
+          </Link>
           <button
+            type="button"
             onClick={() => setShowAdvanceModal(true)}
-            className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer shrink-0 shadow-xs"
+            className="px-3.5 min-h-[40px] bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer shrink-0 shadow-xs"
           >
-            {lang === "hi" ? "आवेदन करें" : "Apply"}
+            {lang === "hi" ? "अग्रिम मांगें" : "Apply"}
           </button>
         </div>
       </div>
@@ -989,82 +952,65 @@ export default function EmployeeHomePage() {
             )}
 
             <div className="space-y-2.5">
-              {/* Prominent 1-Tap Shop Presence Instant Verification */}
-              <div className="p-3.5 bg-emerald-50 border-2 border-emerald-300 rounded-2xl space-y-2">
+              {/* Legitimate Camera QR Scan Option */}
+              <div className="p-3.5 bg-blue-50/70 border border-blue-200 rounded-2xl space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-emerald-950 flex items-center gap-1.5">
-                    <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                    {lang === "hi" ? "दुकान में उपस्थित हैं?" : "At Shop Counter?"}
-                  </span>
-                  <span className="text-[10px] bg-emerald-200 text-emerald-900 font-extrabold px-2 py-0.5 rounded-full">
-                    {lang === "hi" ? "1-टैप सत्यापन" : "1-Tap Verify"}
+                  <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                    <QrCode className="w-4 h-4 text-blue-600" />
+                    {lang === "hi" ? "दुकान QR कोड सत्यापन" : "Shop Counter Dynamic QR"}
                   </span>
                 </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    setQrInput("SHOP-CTR-9921");
-                    setGpsState("VERIFIED");
-                  }}
-                  className="w-full py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer active:scale-95"
-                >
-                  <span>🏢 {lang === "hi" ? "हाँ, मैं दुकान पर उपस्थित हूँ (सत्यापित करें)" : "I am Inside the Shop (Verify)"}</span>
-                </button>
-
-                {/* 📷 Scan Shop Dynamic QR Button */}
-                <button
-                  type="button"
                   onClick={() => setShowScannerModal(true)}
-                  className="w-full py-2.5 px-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer active:scale-95"
+                  className="w-full min-h-[44px] py-2.5 px-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm flex items-center justify-center gap-2 cursor-pointer active:scale-95"
                 >
-                  <Camera size={15} />
-                  <span>{lang === "hi" ? "📷 दुकान QR कोड कैमरा से स्कैन करें" : "📷 Scan Shop QR Code with Camera"}</span>
+                  <Camera size={16} />
+                  <span>{lang === "hi" ? "📷 दुकान QR कोड कैमरा से स्कैन करें" : "📷 Scan Rotating Shop QR Code"}</span>
                 </button>
               </div>
 
-              <div className="flex items-center justify-between">
+              {checkInError && (
+                <div className="p-2.5 bg-red-50 border border-red-200 rounded-xl text-xs font-semibold text-red-700">
+                  {checkInError}
+                </div>
+              )}
+
+              <div className="space-y-1">
                 <label className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
-                  <QrCode className="w-4 h-4 text-slate-500" /> {lang === "hi" ? "काउंटर टोकन (वैकल्पिक)" : "Counter QR Token (Optional)"}
+                  <QrCode className="w-4 h-4 text-slate-500" /> {lang === "hi" ? "काउंटर QR टोकन दर्ज करें (यदि स्कैन न हो सके)" : "Manual Shop QR Token (WCRM-SHOP-...)"}
                 </label>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setQrInput("SHOP-CTR-9921");
-                    setGpsState("VERIFIED");
+                <input
+                  type="text"
+                  placeholder="WCRM-SHOP-..."
+                  value={qrInput}
+                  onChange={(e) => {
+                    setCheckInError(null);
+                    setQrInput(e.target.value);
                   }}
-                  className="text-[11px] font-bold text-[#1a73e8] hover:underline cursor-pointer"
-                >
-                  ⚡ Auto-Fill
-                </button>
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-xs text-slate-900 font-mono focus:bg-white"
+                />
               </div>
-
-              <input
-                type="text"
-                placeholder="Optional: Enter shop counter QR token..."
-                value={qrInput}
-                onChange={(e) => setQrInput(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-xs text-slate-900 font-mono focus:bg-white"
-              />
             </div>
 
             <div className="flex items-center gap-3 pt-2">
               <button
                 type="button"
                 onClick={() => setShowCheckInModal(false)}
-                className="w-1/3 py-2.5 border border-slate-200 text-slate-700 rounded-xl text-xs font-semibold cursor-pointer hover:bg-slate-50"
+                className="w-1/3 min-h-[44px] py-2.5 border border-slate-200 text-slate-700 rounded-xl text-xs font-semibold cursor-pointer hover:bg-slate-50"
               >
-                Cancel
+                {lang === "hi" ? "रद्द करें" : "Cancel"}
               </button>
               {(() => {
-                const isQrValid = qrInput.trim().toUpperCase() === "SHOP-CTR-9921" || qrInput.trim().length >= 4;
+                const isQrValid = isValidShopQrToken(qrInput);
                 const canCheckIn = isQrValid || gpsState === "VERIFIED";
 
                 return (
                   <button
                     type="button"
                     disabled={!canCheckIn}
-                    onClick={handleConfirmCheckIn}
-                    className={`w-2/3 py-2.5 rounded-xl text-xs font-bold shadow-xs transition-all flex items-center justify-center gap-1.5 ${
+                    onClick={() => void handleConfirmCheckIn()}
+                    className={`w-2/3 min-h-[44px] py-2.5 rounded-xl text-xs font-bold shadow-xs transition-all flex items-center justify-center gap-1.5 ${
                       canCheckIn
                         ? "bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer active:scale-95 shadow-md shadow-emerald-600/20"
                         : "bg-slate-200 text-slate-400 cursor-not-allowed border border-slate-300"
@@ -1073,22 +1019,22 @@ export default function EmployeeHomePage() {
                     {isQrValid ? (
                       <>
                         <CheckCircle2 className="w-4 h-4" />
-                        <span>✓ Confirm Check In (Counter Verified)</span>
+                        <span>{lang === "hi" ? "✓ QR से चेक-इन पक्का करें" : "✓ Confirm Check In (QR Verified)"}</span>
                       </>
                     ) : gpsState === "LOCATING" ? (
                       <>
                         <RefreshCw className="w-4 h-4 animate-spin" />
-                        <span>लोकेशन जांच रहे हैं...</span>
+                        <span>{lang === "hi" ? "लोकेशन जांच रहे हैं..." : "Locating GPS..."}</span>
                       </>
                     ) : gpsState === "VERIFIED" ? (
                       <>
                         <CheckCircle2 className="w-4 h-4" />
-                        <span>✓ Confirm Check In ({distanceMeters}m)</span>
+                        <span>{lang === "hi" ? `✓ GPS से चेक-इन करें (${distanceMeters}m)` : `✓ Confirm GPS Check In (${distanceMeters}m)`}</span>
                       </>
                     ) : (
                       <>
                         <QrCode className="w-4 h-4" />
-                        <span>टोकन Auto-Fill करके Punch करें</span>
+                        <span>{lang === "hi" ? "GPS या दुकान QR से सत्यापित करें" : "Scan Shop QR or Verify GPS"}</span>
                       </>
                     )}
                   </button>
@@ -1119,6 +1065,12 @@ export default function EmployeeHomePage() {
             </div>
 
             <form onSubmit={handleAdvanceSubmit} className="space-y-4">
+              {advanceError && (
+                <div className="p-2.5 bg-red-50 border border-red-200 rounded-xl text-[11px] font-bold text-red-700 flex items-center gap-2">
+                  <AlertCircle size={14} className="shrink-0" />
+                  <span>{advanceError}</span>
+                </div>
+              )}
               <div className="space-y-1.5">
                 <label className="text-xs font-semibold text-slate-700">
                   {lang === "hi" ? "अनुरोधित राशि (₹) *" : "Requested Amount (₹) *"}
@@ -1130,7 +1082,10 @@ export default function EmployeeHomePage() {
                   required
                   placeholder="e.g. 5000"
                   value={advanceForm.amount}
-                  onChange={(e) => setAdvanceForm({ ...advanceForm, amount: e.target.value })}
+                  onChange={(e) => {
+                    setAdvanceForm({ ...advanceForm, amount: e.target.value });
+                    setAdvanceError(null);
+                  }}
                   className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-base font-bold text-slate-900 font-mono focus:bg-white"
                 />
               </div>
@@ -1144,7 +1099,7 @@ export default function EmployeeHomePage() {
                   onChange={(e) =>
                     setAdvanceForm({
                       ...advanceForm,
-                      repaymentTerm: e.target.value as any,
+                      repaymentTerm: e.target.value as AdvanceRequest["mode"],
                     })
                   }
                   className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-900 font-medium focus:bg-white"
@@ -1243,7 +1198,7 @@ export default function EmployeeHomePage() {
                     {lang === "hi" ? "फ़ोन नंबर" : "Contact Phone"}
                   </span>
                   <div className="font-semibold text-slate-800 mt-0.5">
-                    {currentEmployeeProfile?.phone || (user as any)?.phone || "—"}
+                    {currentEmployeeProfile?.phone || (user as { phone?: string } | null)?.phone || "—"}
                   </div>
                 </div>
                 <div>
@@ -1277,12 +1232,20 @@ export default function EmployeeHomePage() {
 
                 {isChangingPassword ? (
                   <form onSubmit={handlePasswordChange} className="space-y-2.5 pt-1">
+                    {passwordError && (
+                      <div className="p-2.5 bg-red-50 border border-red-200 rounded-xl text-xs font-semibold text-red-700">
+                        {passwordError}
+                      </div>
+                    )}
                     <input
                       type="password"
                       required
                       placeholder={lang === "hi" ? "वर्तमान पासवर्ड" : "Current password"}
                       value={passwordForm.currentPassword}
-                      onChange={(e) => setPasswordForm({ ...passwordForm, currentPassword: e.target.value })}
+                      onChange={(e) => {
+                        setPasswordError(null);
+                        setPasswordForm({ ...passwordForm, currentPassword: e.target.value });
+                      }}
                       className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
                     />
                     <input
@@ -1290,7 +1253,10 @@ export default function EmployeeHomePage() {
                       required
                       placeholder={lang === "hi" ? "नया पासवर्ड (न्यूनतम 6 अक्षर)" : "New password (min 6 chars)"}
                       value={passwordForm.newPassword}
-                      onChange={(e) => setPasswordForm({ ...passwordForm, newPassword: e.target.value })}
+                      onChange={(e) => {
+                        setPasswordError(null);
+                        setPasswordForm({ ...passwordForm, newPassword: e.target.value });
+                      }}
                       className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
                     />
                     <input
@@ -1298,22 +1264,29 @@ export default function EmployeeHomePage() {
                       required
                       placeholder={lang === "hi" ? "नए पासवर्ड की पुष्टि करें" : "Confirm new password"}
                       value={passwordForm.confirmPassword}
-                      onChange={(e) => setPasswordForm({ ...passwordForm, confirmPassword: e.target.value })}
+                      onChange={(e) => {
+                        setPasswordError(null);
+                        setPasswordForm({ ...passwordForm, confirmPassword: e.target.value });
+                      }}
                       className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
                     />
                     <div className="flex items-center justify-end gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => setIsChangingPassword(false)}
-                        className="px-3 py-1.5 border border-slate-200 rounded-lg text-xs font-semibold text-slate-600"
+                        onClick={() => {
+                          setIsChangingPassword(false);
+                          setPasswordError(null);
+                        }}
+                        className="px-3 py-1.5 border border-slate-200 rounded-lg text-xs font-semibold text-slate-600 cursor-pointer"
                       >
                         {lang === "hi" ? "रद्द करें" : "Cancel"}
                       </button>
                       <button
                         type="submit"
-                        className="px-4 py-1.5 bg-[#1a73e8] hover:bg-blue-700 text-white rounded-lg text-xs font-bold"
+                        disabled={passwordSaving}
+                        className="px-4 py-1.5 bg-[#1a73e8] hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold cursor-pointer"
                       >
-                        {lang === "hi" ? "पासवर्ड सहेजें" : "Update Password"}
+                        {passwordSaving ? "..." : (lang === "hi" ? "पासवर्ड सहेजें" : "Update Password")}
                       </button>
                     </div>
                   </form>
@@ -1409,6 +1382,11 @@ export default function EmployeeHomePage() {
                 />
               </div>
 
+              {correctionError && (
+                <div className="p-2.5 bg-red-50 border border-red-200 rounded-xl text-xs font-semibold text-red-700">
+                  {correctionError}
+                </div>
+              )}
               <div className="space-y-1.5">
                 <label className="text-xs font-semibold text-slate-700">
                   {lang === "hi" ? "पंच छूटने का कारण *" : "Reason for Missed Punch *"}
@@ -1450,6 +1428,15 @@ export default function EmployeeHomePage() {
         isOpen={showScannerModal}
         onClose={() => setShowScannerModal(false)}
         onScanSuccess={(token) => {
+          if (!isValidShopQrToken(token)) {
+            setCheckInError(
+              lang === "hi"
+                ? "अमान्य QR कोड। कृपया केवल दुकान काउंटर का लाइव QR कोड स्कैन करें।"
+                : "Invalid QR code. Please scan the live rotating Shop Counter QR."
+            );
+            return;
+          }
+          setCheckInError(null);
           setQrInput(token);
           setGpsState("VERIFIED");
           showToast(lang === "hi" ? "✓ दुकान QR कोड सफलतापूर्वक स्कैन हुआ!" : "✓ Shop QR successfully scanned!");

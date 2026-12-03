@@ -242,6 +242,8 @@ export interface OrderItem {
   claimedBy?: string;
   claimedAt?: string;
   deliveredAt?: string;
+  podPhoto?: string;
+  podSignature?: string;
   notes?: string;
   created: string;
   broadcastTarget?: "ALL" | "SPECIFIC";
@@ -295,7 +297,7 @@ export interface LeaveRequest {
   period: "FULL_DAY" | "FIRST_HALF" | "SECOND_HALF";
   days: number;
   reason: string;
-  status: "PENDING" | "APPROVED" | "REJECTED";
+  status: "PENDING" | "APPROVED" | "REJECTED" | "CANCELLED";
   appliedAt: string;
   balanceRemaining: number;
   totalEntitlement: number;
@@ -306,6 +308,7 @@ export interface ComplaintComment {
   role: "ADMIN" | "EMPLOYEE";
   text: string;
   time: string;
+  isInternal?: boolean;
 }
 
 export interface ComplaintItem {
@@ -1254,6 +1257,87 @@ export const applyLeaveInStore = (data: {
   return newLeave;
 };
 
+export const cancelLeaveInStore = (leaveId: string, employeeCode: string): boolean => {
+  const store = getCRMStore();
+  const normCode = (employeeCode || "").trim().toUpperCase();
+  const idx = (store.leaves || []).findIndex((l) => l.id === leaveId);
+  if (idx === -1) return false;
+  const lv = store.leaves[idx];
+  if (lv.status !== "PENDING") return false;
+  if (normCode && (lv.employeeCode || "").trim().toUpperCase() !== normCode) return false;
+  store.leaves[idx] = { ...lv, status: "CANCELLED" as LeaveRequest["status"] };
+  saveCRMStore(store);
+  return true;
+};
+
+export const isTaskAssignedToEmployee = (
+  task: TaskItem,
+  empCode?: string,
+  empName?: string
+): boolean => {
+  if (!task) return false;
+  const cleanCode = (empCode || "").trim().toUpperCase();
+  const cleanName = (empName || "").trim().toLowerCase();
+  const taskCode = (task.assigneeCode || "").trim().toUpperCase();
+  const taskName = (task.assignee || "").trim().toLowerCase();
+  if (taskName === "all" || taskName === "all employees" || taskCode === "ALL") {
+    return true;
+  }
+  if (taskCode) {
+    return Boolean(cleanCode && taskCode === cleanCode);
+  }
+  return Boolean(cleanName && taskName && taskName === cleanName);
+};
+
+export const isOrderAssignedToEmployee = (
+  order: OrderItem,
+  empCode?: string,
+  empName?: string
+): boolean => {
+  if (!order) return false;
+  const cleanCode = (empCode || "").trim().toUpperCase();
+  const cleanName = (empName || "").trim().toLowerCase();
+  const orderCode = (order.assignedToCode || "").trim().toUpperCase();
+  if (orderCode && cleanCode) {
+    if (orderCode === cleanCode) return true;
+  }
+  if (cleanCode && (order.claimedBy || "").trim().toUpperCase() === cleanCode) return true;
+  if (cleanName) {
+    if ((order.claimedBy || "").trim().toLowerCase() === cleanName) return true;
+    if ((order.packedBy || "").trim().toLowerCase() === cleanName) return true;
+    if ((order.assignedToName || "").trim().toLowerCase() === cleanName) return true;
+    if ((order.assignedDriverCode || "").trim().toUpperCase() === cleanCode && cleanCode) return true;
+  }
+  return false;
+};
+
+export const isValidShopQrToken = (token: string): boolean => {
+  const raw = (token || "").trim();
+  if (!raw) return false;
+  if (raw.startsWith("{") && raw.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(raw) as { type?: string; nonce?: string; token?: string };
+      if (parsed.type === "WCRM_ATTENDANCE_SHOP_QR" && typeof parsed.nonce === "string") {
+        return /^WCRM-SHOP-[A-Z0-9]{4,}-[A-Z0-9]{4,}$/i.test(parsed.nonce.trim());
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+  return /^WCRM-SHOP-[A-Z0-9]{4,}-[A-Z0-9]{4,}$/i.test(raw);
+};
+
+export const updateEmployeePasswordInStore = (employeeCode: string, newPassword: string): boolean => {
+  const store = getCRMStore();
+  const norm = (employeeCode || "").trim().toUpperCase();
+  const emp = (store.employees || []).find((e) => (e.code || "").trim().toUpperCase() === norm);
+  if (!emp) return false;
+  emp.initialPassword = newPassword;
+  saveCRMStore(store);
+  return true;
+};
+
 export const createAdvanceRequestInStore = (data: {
   employeeId: string;
   employee: string;
@@ -1672,7 +1756,7 @@ export const dispatchOrderInStore = (
 
 export const completeOrderDeliveryInStore = (
   orderId: string,
-  data?: { notes?: string }
+  data?: { notes?: string; podPhoto?: string; podSignature?: string }
 ): boolean => {
   const store = getCRMStore();
   const order = (store.orders || []).find((o) => o.id === orderId);
@@ -1690,6 +1774,12 @@ export const completeOrderDeliveryInStore = (
   order.deliveredAt = nowFormatted;
   if (data?.notes) {
     order.deliveryNotes = data.notes;
+  }
+  if (data?.podPhoto) {
+    order.podPhoto = data.podPhoto;
+  }
+  if (data?.podSignature) {
+    order.podSignature = data.podSignature;
   }
   order._updatedTimestamp = Date.now();
   order.updatedAt = new Date().toISOString();

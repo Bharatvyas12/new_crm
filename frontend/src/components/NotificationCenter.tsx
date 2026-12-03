@@ -15,7 +15,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import Link from "next/link";
-import { getCRMStore, subscribeToCRMStore, OrderItem, TaskItem } from "@/lib/store";
+import { getCRMStore, subscribeToCRMStore, isTaskAssignedToEmployee, isShiftForToday } from "@/lib/store";
 import { useAuth } from "@/lib/hooks/use-auth";
 import { useLanguage } from "@/lib/i18n";
 
@@ -98,12 +98,7 @@ export function NotificationCenter({ isEmployee = false }: { isEmployee?: boolea
       // 2. Incomplete / Pending Tasks strictly assigned to this employee
       const myIncompleteTasks = (store.tasks || []).filter((t) => {
         if (t.status !== "Assigned" && t.status !== "In Progress") return false;
-        const taskCode = (t.assigneeCode || "").trim().toUpperCase();
-        const taskAssignee = (t.assignee || "").trim().toLowerCase();
-        if (rawCode && taskCode && taskCode === rawCode) return true;
-        if (rawName && (taskAssignee === rawName || taskAssignee === "all" || taskAssignee === "all employees")) return true;
-        if (rawName.length >= 3 && taskAssignee.length >= 3 && (taskAssignee.includes(rawName) || rawName.includes(taskAssignee))) return true;
-        return false;
+        return isTaskAssignedToEmployee(t, rawCode, rawName);
       });
 
       if (myIncompleteTasks.length > 0) {
@@ -124,9 +119,10 @@ export function NotificationCenter({ isEmployee = false }: { isEmployee?: boolea
         });
       }
 
-      // 3. Active Shift reminder if shift not started
+      // 3. Active Shift reminder if shift not started today
       const activeShift = rawCode ? store.activeShifts?.[rawCode] : undefined;
-      if (rawCode && (!activeShift || activeShift.shiftState === "NOT_STARTED")) {
+      const checkedInToday = activeShift && isShiftForToday(activeShift) && activeShift.shiftState !== "NOT_STARTED";
+      if (rawCode && !checkedInToday) {
         items.push({
           id: "shift-not-started",
           type: "CORRECTION",
@@ -268,8 +264,10 @@ export function NotificationCenter({ isEmployee = false }: { isEmployee?: boolea
   return (
     <div className="relative font-sans">
       <button
+        type="button"
         onClick={() => setIsOpen(!isOpen)}
-        className="relative p-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors cursor-pointer flex items-center justify-center"
+        aria-label={lang === "hi" ? "सूचनाएं व अनुस्मारक" : "Notifications & Live Reminders"}
+        className="relative w-10 h-10 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 border border-slate-200/80 transition-colors cursor-pointer flex items-center justify-center shrink-0"
         title={lang === "hi" ? "सूचनाएं एवं अनुस्मारक" : "Notifications & Live Reminders"}
       >
         <Bell size={18} />

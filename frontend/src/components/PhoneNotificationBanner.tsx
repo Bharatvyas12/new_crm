@@ -25,14 +25,18 @@ export function PhoneNotificationBanner({ userCode = "E001", isEmployee = true }
   const [isStandalone, setIsStandalone] = useState(false);
   const [loading, setLoading] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [minimized, setMinimized] = useState(false);
+  const [minimized, setMinimized] = useState(true);
 
   useEffect(() => {
     setMounted(true);
     if (typeof window === "undefined") return;
 
-    const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) && !(window as any).MSStream;
-    const standalone = window.matchMedia("(display-mode: standalone)").matches || (navigator as any).standalone === true;
+    const ios =
+      /iPad|iPhone|iPod/.test(navigator.userAgent) &&
+      !(window as unknown as { MSStream?: unknown }).MSStream;
+    const standalone =
+      Boolean(window.matchMedia?.("(display-mode: standalone)")?.matches) ||
+      (navigator as unknown as { standalone?: boolean }).standalone === true;
     setIsIOSWeb(ios && !standalone);
     setIsStandalone(standalone);
 

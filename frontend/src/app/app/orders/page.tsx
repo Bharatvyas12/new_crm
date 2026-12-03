@@ -30,8 +30,10 @@ import {
   Edit3,
   ChevronLeft,
   ChevronRight,
+  Camera,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { useAuth } from "@/lib/hooks/use-auth";
 import { useLanguage } from "@/lib/i18n";
 import {
@@ -49,10 +51,11 @@ import {
   sortOrdersNewestFirst,
   getOrderTimestamp,
   getOrderDateString,
+  isOrderAssignedToEmployee,
   OrderItem,
   EmployeeItem,
 } from "@/lib/store";
-import { playLiveSoundNotification, forceSyncNow } from "@/lib/syncEngine";
+import { playLiveSoundNotification, forceSyncNow, pushStoreToCloud } from "@/lib/syncEngine";
 import { compressImage } from "@/lib/imageCompressor";
 
 export default function EmployeeOrdersPage() {
@@ -121,7 +124,20 @@ export default function EmployeeOrdersPage() {
     notes: "",
   });
 
+  // Pagination, Validation & POD Sheet States
+  const [allOrdersLimit, setAllOrdersLimit] = useState(20);
+  const [handoverConfirmOrder, setHandoverConfirmOrder] = useState<OrderItem | null>(null);
+  const [completingOrder, setCompletingOrder] = useState<OrderItem | null>(null);
+  const [podNotes, setPodNotes] = useState("");
+  const [podPhoto, setPodPhoto] = useState<string | null>(null);
+  const [isUploadingPod, setIsUploadingPod] = useState(false);
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [createOrderError, setCreateOrderError] = useState<string | null>(null);
+  const [toastIsError, setToastIsError] = useState(false);
+
   const handleOpenDispatchModal = (order: OrderItem) => {
+    setDispatchError(null);
     setDispatchingOrder(order);
     const deliveryEmp = employees.find(
       (e) => e.department === "Delivery" || (e.designation && e.designation.toLowerCase().includes("driver"))
@@ -139,9 +155,10 @@ export default function EmployeeOrdersPage() {
     e.preventDefault();
     if (!dispatchingOrder) return;
     if (!dispatchForm.driverName.trim()) {
-      alert(lang === "hi" ? "कृपया ड्राइवर का नाम दर्ज करें!" : "Please enter Driver Name!");
+      setDispatchError(lang === "hi" ? "कृपया ड्राइवर का नाम दर्ज करें!" : "Please enter Driver Name!");
       return;
     }
+    setDispatchError(null);
 
     dispatchOrderInStore(dispatchingOrder.id, {
       deliveryMode: "DRIVER",
@@ -152,6 +169,7 @@ export default function EmployeeOrdersPage() {
       notes: dispatchForm.notes.trim(),
     });
 
+    void pushStoreToCloud(getCRMStore());
     showToast(
       lang === "hi"
         ? `✓ ऑर्डर ${dispatchingOrder.orderCode} ड्राइवर ${dispatchForm.driverName} को सौंपा गया (गाड़ी रवाना)!`
@@ -161,34 +179,45 @@ export default function EmployeeOrdersPage() {
   };
 
   const handleCustomerHandover = (order: OrderItem) => {
-    const confirmMsg =
-      lang === "hi"
-        ? `क्या ग्राहक स्वयं गाड़ी या लोडर लाया है और माल ले गया?\n\nऑर्डर: ${order.orderCode} (${order.customerName})`
-        : `Did the customer pick up the goods directly with their own vehicle?\n\nOrder: ${order.orderCode} (${order.customerName})`;
+    setHandoverConfirmOrder(order);
+  };
 
-    if (window.confirm(confirmMsg)) {
-      dispatchOrderInStore(order.id, {
-        deliveryMode: "CUSTOMER_PICKUP",
-      });
-      showToast(
-        lang === "hi"
-          ? `✓ ऑर्डर ${order.orderCode} ग्राहक को सुपुर्द किया गया (डिलीवरी पूर्ण)!`
-          : `✓ Order ${order.orderCode} marked as Customer Handover (Delivered)!`
-      );
-    }
+  const confirmCustomerHandover = () => {
+    if (!handoverConfirmOrder) return;
+    dispatchOrderInStore(handoverConfirmOrder.id, {
+      deliveryMode: "CUSTOMER_PICKUP",
+    });
+    void pushStoreToCloud(getCRMStore());
+    showToast(
+      lang === "hi"
+        ? `✓ ऑर्डर ${handoverConfirmOrder.orderCode} ग्राहक को सुपुर्द किया गया (डिलीवरी पूर्ण)!`
+        : `✓ Order ${handoverConfirmOrder.orderCode} marked as Customer Handover (Delivered)!`
+    );
+    setHandoverConfirmOrder(null);
   };
 
   const handleCompleteDelivery = (order: OrderItem) => {
-    const notes = window.prompt(
-      lang === "hi" ? "डिलीवरी नोट या विवरण (वैकल्पिक):" : "Delivery notes or remarks (optional):",
-      ""
-    );
-    completeOrderDeliveryInStore(order.id, { notes: notes || undefined });
+    setCompletingOrder(order);
+    setPodNotes("");
+    setPodPhoto(null);
+  };
+
+  const handleConfirmPodDelivery = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!completingOrder) return;
+    completeOrderDeliveryInStore(completingOrder.id, {
+      notes: podNotes.trim() || undefined,
+      podPhoto: podPhoto || undefined,
+    });
+    void pushStoreToCloud(getCRMStore());
     showToast(
       lang === "hi"
-        ? `✓ ऑर्डर ${order.orderCode} की डिलीवरी पूर्ण दर्ज हुई!`
-        : `✓ Order ${order.orderCode} marked as Delivered!`
+        ? `✓ ऑर्डर ${completingOrder.orderCode} की डिलीवरी पूर्ण दर्ज हुई!`
+        : `✓ Order ${completingOrder.orderCode} marked as Delivered!`
     );
+    setCompletingOrder(null);
+    setPodNotes("");
+    setPodPhoto(null);
   };
 
   const [showBroadcastModal, setShowBroadcastModal] = useState(false);
@@ -219,9 +248,10 @@ export default function EmployeeOrdersPage() {
     return () => unsubscribe();
   }, [user]);
 
-  const showToast = (msg: string) => {
+  const showToast = (msg: string, isError = false) => {
+    setToastIsError(isError);
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3000);
+    setTimeout(() => setToastMessage(null), 3500);
   };
 
   const handleClearFilters = () => {
@@ -230,6 +260,7 @@ export default function EmployeeOrdersPage() {
     setCustomDate("");
     setPriorityFilter("Any");
     setSortBy("NEWEST");
+    setAllOrdersLimit(20);
   };
 
   const isEditableBeforeTransit = (status: OrderItem["status"]) => {
@@ -330,21 +361,16 @@ export default function EmployeeOrdersPage() {
   const deletedSet = getDeletedOrderIds();
   const rawPoolOrders = orders.filter((o) => o.status === "Broadcasted" && !o.isDeleted && !deletedSet.has(o.id));
   const rawMyOrders = orders.filter((o) => {
-    if (o.status === "Broadcasted" || o.status === "Draft" || o.status === "Cancelled" || o.isDeleted || deletedSet.has(o.id)) return false;
-    const nameMatch =
-      (o.claimedBy && (
-        o.claimedBy.toLowerCase() === employeeName.toLowerCase() ||
-        o.claimedBy.toLowerCase().includes(employeeName.toLowerCase()) ||
-        employeeName.toLowerCase().includes(o.claimedBy.toLowerCase())
-      )) ||
-      (o.assignedToName && (
-        o.assignedToName.toLowerCase() === employeeName.toLowerCase() ||
-        o.assignedToName.toLowerCase().includes(employeeName.toLowerCase()) ||
-        employeeName.toLowerCase().includes(o.assignedToName.toLowerCase())
-      )) ||
-      (user?.employee_id && o.assignedToCode === user.employee_id) ||
-      (user?.employee_id && o.claimedBy?.toLowerCase() === user.employee_id.toLowerCase());
-    return Boolean(nameMatch);
+    if (
+      o.status === "Broadcasted" ||
+      o.status === "Draft" ||
+      o.status === "Cancelled" ||
+      o.isDeleted ||
+      deletedSet.has(o.id)
+    ) {
+      return false;
+    }
+    return isOrderAssignedToEmployee(o, user?.employee_id, employeeName);
   });
   const rawAllOrders = orders.filter((o) => o.status !== "Cancelled" && o.status !== "Draft" && !o.isDeleted && !deletedSet.has(o.id));
 
@@ -389,9 +415,15 @@ export default function EmployeeOrdersPage() {
 
   const handleOpenEditModal = (order: OrderItem) => {
     if (order.status === "Ready" || order.status === "Delivered") {
-      alert("This order is already in transit / delivered and cannot be modified.");
+      showToast(
+        lang === "hi"
+          ? "यह ऑर्डर पहले ही डिस्पैच / डिलीवर हो चुका है और इसमें बदलाव नहीं किया जा सकता।"
+          : "This order is already in transit / delivered and cannot be modified.",
+        true
+      );
       return;
     }
+    setEditError(null);
 
     const initialSlips = (order.receiptPhotos && order.receiptPhotos.length > 0)
       ? [...order.receiptPhotos]
@@ -414,9 +446,10 @@ export default function EmployeeOrdersPage() {
     e.preventDefault();
     if (!editingOrder) return;
     if (!editForm.customerName.trim()) {
-      alert(lang === "hi" ? "कृपया ग्राहक का नाम दर्ज करें!" : "Customer Name is required!");
+      setEditError(lang === "hi" ? "कृपया ग्राहक का नाम दर्ज करें!" : "Customer Name is required!");
       return;
     }
+    setEditError(null);
 
     const success = editOrderInStore(editingOrder.id, {
       customerName: editForm.customerName.trim(),
@@ -431,6 +464,7 @@ export default function EmployeeOrdersPage() {
     });
 
     if (success) {
+      void pushStoreToCloud(getCRMStore());
       showToast(
         lang === "hi"
           ? `✓ ऑर्डर ${editingOrder.orderCode} सफलतापूर्वक अपडेट हुआ!`
@@ -438,14 +472,18 @@ export default function EmployeeOrdersPage() {
       );
       setEditingOrder(null);
     } else {
-      alert("Could not update order. Status may already be in transit or delivered.");
+      setEditError(
+        lang === "hi"
+          ? "ऑर्डर अपडेट नहीं हो सका। संभव है कि यह पहले ही डिस्पैच हो चुका हो।"
+          : "Could not update order. Status may already be in transit or delivered."
+      );
     }
   };
 
   const handleCreateOrder = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newOrder.customerName.trim()) {
-      alert(lang === "hi" ? "कृपया ग्राहक का नाम दर्ज करें!" : "Customer Name is required!");
+      setCreateOrderError(lang === "hi" ? "कृपया ग्राहक का नाम दर्ज करें!" : "Customer Name is required!");
       return;
     }
 
@@ -459,12 +497,19 @@ export default function EmployeeOrdersPage() {
       targetCode = user?.employee_id || "EMP";
     } else if (newOrder.target === "COLLEAGUE") {
       const selectedColleague = employees.find((emp) => emp.code === newOrder.colleagueCode);
-      if (selectedColleague) {
-        isDirect = true;
-        targetName = selectedColleague.name;
-        targetCode = selectedColleague.code;
+      if (!selectedColleague) {
+        setCreateOrderError(
+          lang === "hi"
+            ? "कृपया असाइन करने के लिए एक सहकर्मी चुनें!"
+            : "Please select a valid colleague to assign this order."
+        );
+        return;
       }
+      isDirect = true;
+      targetName = selectedColleague.name;
+      targetCode = selectedColleague.code;
     }
+    setCreateOrderError(null);
 
     const item = registerOrderInStore({
       customerName: newOrder.customerName.trim(),
@@ -530,10 +575,16 @@ export default function EmployeeOrdersPage() {
         <motion.div
           initial={{ opacity: 0, y: -10 }}
           animate={{ opacity: 1, y: 0 }}
-          className="fixed top-4 left-4 right-4 z-50 p-3 bg-slate-900 text-white text-xs font-semibold rounded-xl shadow-lg flex items-center justify-between border border-slate-700"
+          className={`fixed top-16 left-4 right-4 max-w-md mx-auto z-50 p-3 text-white text-xs font-semibold rounded-xl shadow-lg flex items-center justify-between border ${
+            toastIsError ? "bg-red-700 border-red-500" : "bg-slate-900 border-slate-700"
+          }`}
         >
           <span>{toastMessage}</span>
-          <Check size={14} className="text-emerald-400" />
+          {toastIsError ? (
+            <AlertCircle size={14} className="text-red-200 shrink-0" />
+          ) : (
+            <Check size={14} className="text-emerald-400 shrink-0" />
+          )}
         </motion.div>
       )}
 
@@ -1072,24 +1123,13 @@ export default function EmployeeOrdersPage() {
               </p>
             </div>
           ) : (
-            allOrders.map((order) => {
+            <>
+            {allOrders.slice(0, allOrdersLimit).map((order) => {
               const slips = (order.receiptPhotos && order.receiptPhotos.length > 0)
                 ? order.receiptPhotos
                 : (order.receiptPhoto ? [order.receiptPhoto] : []);
 
-              const isMine =
-                (order.claimedBy && (
-                  order.claimedBy.toLowerCase() === employeeName.toLowerCase() ||
-                  order.claimedBy.toLowerCase().includes(employeeName.toLowerCase()) ||
-                  employeeName.toLowerCase().includes(order.claimedBy.toLowerCase())
-                )) ||
-                (order.assignedToName && (
-                  order.assignedToName.toLowerCase() === employeeName.toLowerCase() ||
-                  order.assignedToName.toLowerCase().includes(employeeName.toLowerCase()) ||
-                  employeeName.toLowerCase().includes(order.assignedToName.toLowerCase())
-                )) ||
-                (user?.employee_id && order.assignedToCode === user.employee_id) ||
-                (user?.employee_id && order.claimedBy?.toLowerCase() === user.employee_id.toLowerCase());
+              const isMine = isOrderAssignedToEmployee(order, user?.employee_id, employeeName);
 
               const isBroadcasted = order.status === "Broadcasted";
 
@@ -1242,7 +1282,21 @@ export default function EmployeeOrdersPage() {
                   </div>
                 </motion.div>
               );
-            })
+            })}
+            {allOrders.length > allOrdersLimit && (
+              <div className="pt-2 flex flex-col items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setAllOrdersLimit((prev) => prev + 20)}
+                  className="w-full py-2.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 rounded-xl text-xs font-bold shadow-xs cursor-pointer"
+                >
+                  {lang === "hi"
+                    ? `और ऑर्डर दिखाएं (${Math.min(allOrdersLimit, allOrders.length)} / ${allOrders.length})`
+                    : `Load More Orders (${Math.min(allOrdersLimit, allOrders.length)} of ${allOrders.length})`}
+                </button>
+              </div>
+            )}
+            </>
           )}
         </div>
       )}
@@ -1382,6 +1436,12 @@ export default function EmployeeOrdersPage() {
             </div>
 
             <form onSubmit={handleConfirmDriverDispatch} className="space-y-3.5 text-xs">
+              {dispatchError && (
+                <div className="p-2.5 bg-red-50 border border-red-200 rounded-xl text-[11px] font-bold text-red-700 flex items-center gap-2">
+                  <AlertCircle size={14} className="shrink-0" />
+                  <span>{dispatchError}</span>
+                </div>
+              )}
               {/* Select from Staff / Drivers */}
               <div className="space-y-1">
                 <label className="font-bold text-slate-700 block">
@@ -1520,6 +1580,12 @@ export default function EmployeeOrdersPage() {
             </div>
 
             <form onSubmit={handleSaveEditOrder} className="space-y-4 pt-1">
+              {editError && (
+                <div className="p-2.5 bg-red-50 border border-red-200 rounded-xl text-[11px] font-bold text-red-700 flex items-center gap-2">
+                  <AlertCircle size={14} className="shrink-0" />
+                  <span>{editError}</span>
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {/* Customer Name */}
                 <div className="space-y-1">
@@ -1737,6 +1803,12 @@ export default function EmployeeOrdersPage() {
             </div>
 
             <form onSubmit={handleCreateOrder} className="space-y-4 pt-1">
+              {createOrderError && (
+                <div className="p-2.5 bg-red-50 border border-red-200 rounded-xl text-[11px] font-bold text-red-700 flex items-center gap-2">
+                  <AlertCircle size={14} className="shrink-0" />
+                  <span>{createOrderError}</span>
+                </div>
+              )}
               {/* Target / Destination Selector */}
               <div className="p-3 bg-gradient-to-r from-blue-50 to-indigo-50 border border-blue-200 rounded-2xl space-y-2">
                 <label className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
@@ -1984,6 +2056,162 @@ export default function EmployeeOrdersPage() {
                       ? (lang === "hi" ? "दर्ज करें और क्लेम करें" : "Save & Claim Now")
                       : (lang === "hi" ? "ऑर्डर ब्रॉडकास्ट करें" : "Broadcast Order")}
                   </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* CUSTOMER HANDOVER CONFIRMATION DIALOG */}
+      <ConfirmDialog
+        open={Boolean(handoverConfirmOrder)}
+        title={lang === "hi" ? "ग्राहक को सीधा सुपुर्द करें?" : "Confirm Customer Handover?"}
+        description={
+          handoverConfirmOrder
+            ? lang === "hi"
+              ? `क्या ग्राहक स्वयं गाड़ी या लोडर से सामान ले जा रहा है? (${handoverConfirmOrder.orderCode} - ${handoverConfirmOrder.customerName})`
+              : `Confirm customer picked up the goods directly with their own vehicle for ${handoverConfirmOrder.orderCode} (${handoverConfirmOrder.customerName})?`
+            : ""
+        }
+        confirmLabel={lang === "hi" ? "हाँ, सुपुर्दगी दर्ज करें" : "Confirm Handover"}
+        cancelLabel={lang === "hi" ? "रद्द करें" : "Cancel"}
+        onConfirm={confirmCustomerHandover}
+        onCancel={() => setHandoverConfirmOrder(null)}
+      />
+
+      {/* PROOF OF DELIVERY (POD) BOTTOM SHEET */}
+      {completingOrder && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-in fade-in">
+          <div className="bg-white rounded-t-3xl sm:rounded-3xl max-w-md w-full p-5 sm:p-6 shadow-2xl border border-slate-100 space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <span className="font-mono text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+                  {completingOrder.orderCode}
+                </span>
+                <h3 className="text-base font-bold text-slate-900 mt-1">
+                  {lang === "hi" ? "डिलीवरी प्रमाण (POD) दर्ज करें" : "Complete Delivery & Proof"}
+                </h3>
+                <p className="text-[11px] text-slate-500">{completingOrder.customerName}</p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close POD sheet"
+                onClick={() => setCompletingOrder(null)}
+                className="p-1.5 rounded-full text-slate-400 hover:bg-slate-100 cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmPodDelivery} className="space-y-4 text-xs">
+              {/* Quick Remarks Chips */}
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-bold text-slate-600 block">
+                  {lang === "hi" ? "त्वरित टिप्पणी चुनें:" : "Quick Remark Chips:"}
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    lang === "hi" ? "माल ग्राहक को सुरक्षित सौंप दिया" : "Delivered to shop owner",
+                    lang === "hi" ? "बिल पर हस्ताक्षर प्राप्त" : "Signed bill received",
+                    lang === "hi" ? "कैश काउंटर भुगतान प्राप्त" : "Cash payment collected",
+                  ].map((chip) => (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() => setPodNotes(chip)}
+                      className="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-[11px] cursor-pointer"
+                    >
+                      + {chip}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 block">
+                  {lang === "hi" ? "डिलीवरी टिप्पणी (वैकल्पिक)" : "Delivery Notes / Remarks (Optional)"}
+                </label>
+                <textarea
+                  rows={2}
+                  value={podNotes}
+                  onChange={(e) => setPodNotes(e.target.value)}
+                  placeholder={
+                    lang === "hi"
+                      ? "जैसे: रिसीवर का नाम, या भुगतान विवरण..."
+                      : "Receiver name, cash received, or drop-off details..."
+                  }
+                  className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-medium focus:bg-white focus:outline-none"
+                />
+              </div>
+
+              {/* Optional POD Photo */}
+              <div className="space-y-1.5">
+                <label className="font-bold text-slate-700 block">
+                  {lang === "hi" ? "डिलीवरी फ़ोटो प्रमाण (वैकल्पिक)" : "Delivery Photo Proof (Optional)"}
+                </label>
+                {podPhoto ? (
+                  <div className="p-2 bg-slate-50 border border-slate-200 rounded-xl flex items-center gap-3">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={podPhoto} alt="POD proof" className="w-16 h-16 object-cover rounded-lg border" />
+                    <span className="flex-1 text-[11px] font-semibold text-emerald-700">
+                      {lang === "hi" ? "✓ फ़ोटो संलग्न" : "✓ Delivery photo attached"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setPodPhoto(null)}
+                      className="p-1.5 text-slate-400 hover:text-red-600 cursor-pointer"
+                    >
+                      <X size={16} />
+                    </button>
+                  </div>
+                ) : (
+                  <label className="cursor-pointer flex items-center justify-center gap-2 py-2.5 px-3 bg-slate-50 border border-dashed border-slate-300 hover:border-emerald-500 text-slate-600 rounded-xl font-semibold">
+                    <Camera size={16} className="text-emerald-600" />
+                    <span>
+                      {isUploadingPod
+                        ? lang === "hi"
+                          ? "फ़ोटो तैयार हो रही है..."
+                          : "Compressing photo..."
+                        : lang === "hi"
+                        ? "हस्ताक्षरित पर्ची / माल की फ़ोटो लें"
+                        : "Capture Signed Slip / Goods Photo"}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      className="hidden"
+                      onChange={async (ev) => {
+                        const f = ev.target.files?.[0];
+                        if (!f || !f.type.startsWith("image/")) return;
+                        setIsUploadingPod(true);
+                        try {
+                          const url = await compressImage(f);
+                          setPodPhoto(url);
+                        } finally {
+                          setIsUploadingPod(false);
+                        }
+                      }}
+                    />
+                  </label>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setCompletingOrder(null)}
+                  className="px-4 py-2.5 border border-slate-200 text-slate-700 rounded-xl font-bold cursor-pointer hover:bg-slate-50"
+                >
+                  {lang === "hi" ? "रद्द करें" : "Cancel"}
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
+                >
+                  <CheckCircle size={15} />
+                  <span>{lang === "hi" ? "डिलीवरी पूर्ण करें" : "Mark as Delivered"}</span>
                 </button>
               </div>
             </form>
