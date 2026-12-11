@@ -957,7 +957,10 @@ def _merge_active_shifts(existing_shifts: dict, incoming_shifts: dict) -> dict:
                 if existing and isinstance(existing, dict):
                     existing_ts = float(existing.get("checkInTimestamp") or 0)
                     existing_state = str(existing.get("shiftState") or "")
-                    if shift_ts >= existing_ts or (is_active and existing_state not in ("ACTIVE", "ON_BREAK")):
+                    if shift_ts > existing_ts or (
+                        shift_ts == existing_ts
+                        and (shift_state == "COMPLETED" or existing_state != "COMPLETED")
+                    ):
                         merged[emp_code] = shift
                 else:
                     merged[emp_code] = shift

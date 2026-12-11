@@ -673,9 +673,18 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
             if (isToday) {
               const currentServerShift = mergedShifts[k];
               const sTs = Number(currentServerShift?.checkInTimestamp || 0);
-              if (!currentServerShift || lTs >= sTs) {
+              const sState = String(currentServerShift?.shiftState || "");
+              const lState = String(lObj.shiftState || "");
+              const lOutTs = Number(lObj.checkOutTimestamp || 0);
+              const sOutTs = Number(currentServerShift?.checkOutTimestamp || 0);
+              const shouldKeepLocal =
+                !currentServerShift ||
+                lTs > sTs ||
+                (lTs === sTs && lOutTs > sOutTs) ||
+                (lTs === sTs && (lState === "COMPLETED" || sState !== "COMPLETED"));
+              if (shouldKeepLocal) {
                 mergedShifts[k] = l;
-                if (!currentServerShift || lTs > sTs) {
+                if (!currentServerShift || lTs > sTs || (lTs === sTs && lState === "COMPLETED" && sState !== "COMPLETED")) {
                   hasLocalShiftToSync = true;
                 }
               }

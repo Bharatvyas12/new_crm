@@ -2281,14 +2281,21 @@ export const getEmployeeLiveStatus = (
     matchingAtts[0] ||
     null;
 
+  const hasCompletedShift = Boolean(
+    (shift && isTodayShift && shift.shiftState === "COMPLETED") ||
+    (existingAtt && existingAtt.checkOut && existingAtt.checkOut !== "—" && existingAtt.checkOut.trim() !== "")
+  );
+
   const isOnBreak = Boolean(
-    (shift && isTodayShift && shift.shiftState === "ON_BREAK") ||
-    (existingAtt && existingAtt.status === "On Break")
+    !hasCompletedShift &&
+      ((shift && isTodayShift && shift.shiftState === "ON_BREAK") ||
+        (existingAtt && existingAtt.status === "On Break"))
   );
 
   const isOnDuty = Boolean(
-    (shift && isTodayShift && (shift.shiftState === "ACTIVE" || shift.shiftState === "ON_BREAK")) ||
-    (existingAtt && (existingAtt.status === "Present" || existingAtt.status === "On Break") && (!existingAtt.checkOut || existingAtt.checkOut === "—" || existingAtt.checkOut.trim() === ""))
+    !hasCompletedShift &&
+      ((shift && isTodayShift && (shift.shiftState === "ACTIVE" || shift.shiftState === "ON_BREAK")) ||
+        (existingAtt && (existingAtt.status === "Present" || existingAtt.status === "On Break") && (!existingAtt.checkOut || existingAtt.checkOut === "—" || existingAtt.checkOut.trim() === "")))
   );
 
   const ongoingBreakSec = isOnBreak && shift?.breakStartedAt ? Math.floor((Date.now() - shift.breakStartedAt) / 1000) : 0;

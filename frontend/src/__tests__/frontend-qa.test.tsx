@@ -222,4 +222,69 @@ describe("Frontend QA & UX Suite", () => {
       expect(screen.queryByText("Action saved cleanly")).not.toBeInTheDocument();
     });
   });
+
+  it("Attendance: displays Partial Day (Checked Out) instead of Present (Active Shift) after employee check-out", async () => {
+    const todayStr = new Date().toLocaleDateString("en-US", {
+      month: "short",
+      day: "2-digit",
+      year: "numeric",
+    });
+    localStorage.setItem(
+      "wcrm_unified_store_v5",
+      JSON.stringify({
+        employees: [
+          {
+            id: "2",
+            code: "E001",
+            name: "Bharat vyas",
+            department: "Operations",
+            designation: "Supervisor",
+            status: "Active",
+          },
+        ],
+        activeShifts: {
+          E001: {
+            employeeCode: "E001",
+            employeeName: "Bharat vyas",
+            department: "Operations",
+            shiftState: "COMPLETED",
+            checkInTime: "12:26 PM",
+            checkInTimestamp: Date.now() - 3600_000,
+            checkOutTime: "01:19 PM",
+            checkOutTimestamp: Date.now() - 60_000,
+            totalBreakSeconds: 0,
+            date: todayStr,
+            distanceM: 28,
+          },
+        },
+        attendance: [
+          {
+            id: "att-1",
+            employeeCode: "E001",
+            employeeName: "Bharat vyas",
+            department: "Operations",
+            date: todayStr,
+            checkIn: "12:26 PM",
+            checkOut: "01:19 PM",
+            workedHours: 0.9,
+            overtimeHours: 0,
+            classification: "PARTIAL_DAY",
+            status: "Present",
+            distanceM: 28,
+          },
+        ],
+      })
+    );
+
+    render(
+      <ToastProvider>
+        <AdminAttendanceRegisterPage />
+      </ToastProvider>
+    );
+
+    expect(
+      await screen.findByRole("status", { name: /partial day checked out/i })
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/present \(active shift\)/i)).not.toBeInTheDocument();
+  });
 });

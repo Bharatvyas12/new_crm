@@ -145,15 +145,25 @@ export default function AdminAttendanceRegisterPage() {
         const shift: ActiveShiftState | null =
           isTargetToday && isShiftForToday(rawShift) ? rawShift : null;
 
+        const hasCheckedOut = Boolean(
+          shift?.shiftState === "COMPLETED" ||
+            (existing?.checkOut &&
+              existing.checkOut !== UI_STRINGS.EMPTY_VALUE &&
+              existing.checkOut.trim() !== "")
+        );
         const isShiftOnDuty = Boolean(
-          shift && (shift.shiftState === "ACTIVE" || shift.shiftState === "ON_BREAK")
+          !hasCheckedOut &&
+            shift &&
+            (shift.shiftState === "ACTIVE" || shift.shiftState === "ON_BREAK")
         );
         const isAttPresent = Boolean(
-          existing && (existing.status === "Present" || existing.status === "On Break")
+          !hasCheckedOut &&
+            existing &&
+            (existing.status === "Present" || existing.status === "On Break")
         );
 
-        // 1. Target is TODAY and employee is on duty
-        if (isTargetToday && (live?.isOnDuty || isShiftOnDuty || isAttPresent)) {
+        // 1. Target is TODAY and employee is on duty (not yet checked out)
+        if (isTargetToday && !hasCheckedOut && (live?.isOnDuty || isShiftOnDuty || isAttPresent)) {
           const isOnBreak =
             Boolean(live?.isOnBreak) ||
             shift?.shiftState === "ON_BREAK" ||
@@ -318,8 +328,17 @@ export default function AdminAttendanceRegisterPage() {
     setEditingRecord(null);
   };
 
-  const getStatusBadge = (classification: string, status: string, shiftState?: string) => {
-    if (shiftState === "ON_BREAK" || status === "On Break") {
+  const getStatusBadge = (
+    classification: string,
+    status: string,
+    shiftState?: string,
+    checkOut?: string
+  ) => {
+    const isCheckedOut = Boolean(
+      shiftState === "COMPLETED" ||
+        (checkOut && checkOut !== UI_STRINGS.EMPTY_VALUE && checkOut.trim() !== "")
+    );
+    if (!isCheckedOut && (shiftState === "ON_BREAK" || status === "On Break")) {
       return (
         <span
           role="status"
@@ -365,6 +384,17 @@ export default function AdminAttendanceRegisterPage() {
           </span>
         );
       case "PARTIAL_DAY":
+        if (isCheckedOut) {
+          return (
+            <span
+              role="status"
+              aria-label="Partial Day Checked Out"
+              className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-200"
+            >
+              Partial Day (Checked Out)
+            </span>
+          );
+        }
         return (
           <span
             role="status"
@@ -718,7 +748,7 @@ export default function AdminAttendanceRegisterPage() {
                         <span className="text-slate-400">0 hrs</span>
                       )}
                     </td>
-                    <td className="py-3.5 px-5">{getStatusBadge(row.classification, row.status, row.shiftState)}</td>
+                    <td className="py-3.5 px-5">{getStatusBadge(row.classification, row.status, row.shiftState, row.checkOut)}</td>
                     <td className="py-3.5 px-5 text-xs text-slate-600 font-mono">
                       {row.distanceM > 0
                         ? `${row.distanceM}m from shop`
