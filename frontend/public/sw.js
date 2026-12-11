@@ -1,5 +1,5 @@
 // Workforce CRM Service Worker for PWA Offline, Quick Launch & System Push Notifications
-const CACHE_NAME = "wcrm-pwa-v5";
+const CACHE_NAME = "wcrm-pwa-v6";
 const STATIC_ASSETS = [
   "/",
   "/app",

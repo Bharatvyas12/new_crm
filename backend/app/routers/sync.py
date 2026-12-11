@@ -1288,7 +1288,7 @@ def broadcast_web_push(title: str, body: str, url: str = "/app", target_code: Op
 
 
 
-def _create_sync_token(emp_code: str, role: str, session_id: Optional[str] = None, ttl_hours: int = 24) -> str:
+def _create_sync_token(emp_code: str, role: str, session_id: Optional[str] = None, ttl_hours: int = 720) -> str:
     payload = {
         "sub": (emp_code or "").strip().upper(),
         "role": (role or "EMPLOYEE").strip().upper(),

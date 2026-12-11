@@ -120,9 +120,11 @@ export function PWAInstallPrompt() {
     setIsSyncing(true);
     setSyncSuccess(false);
     try {
-      await forceSyncNow();
-      setSyncSuccess(true);
-      setTimeout(() => setSyncSuccess(false), 2000);
+      const ok = await forceSyncNow();
+      if (ok) {
+        setSyncSuccess(true);
+        setTimeout(() => setSyncSuccess(false), 2000);
+      }
     } catch {
       // ignore
     } finally {

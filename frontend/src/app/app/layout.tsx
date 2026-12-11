@@ -34,6 +34,8 @@ import {
   forceSyncNow,
   hasCloudSyncedThisSession,
   isSyncOfflineOrPending,
+  getLastPushError,
+  getSyncToken,
 } from "@/lib/syncEngine";
 import { NotificationCenter } from "@/components/NotificationCenter";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
@@ -110,14 +112,21 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
       import("@/lib/syncEngine").then((mod) => mod.initCloudSync());
     }
     const updateHealth = () => {
-      setSyncOffline(isSyncOfflineOrPending() || (typeof navigator !== "undefined" && !navigator.onLine));
+      const missingToken = !getSyncToken();
+      setSyncOffline(
+        missingToken ||
+          isSyncOfflineOrPending() ||
+          (typeof navigator !== "undefined" && !navigator.onLine)
+      );
     };
     updateHealth();
     window.addEventListener("wcrm_sync_health", updateHealth);
+    window.addEventListener("wcrm_store_updated", updateHealth);
     window.addEventListener("online", updateHealth);
     window.addEventListener("offline", updateHealth);
     return () => {
       window.removeEventListener("wcrm_sync_health", updateHealth);
+      window.removeEventListener("wcrm_store_updated", updateHealth);
       window.removeEventListener("online", updateHealth);
       window.removeEventListener("offline", updateHealth);
     };
@@ -424,6 +433,25 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
     const ok = await forceSyncNow();
     setSyncOffline(!ok);
     setIsManualSyncing(false);
+    if (ok) {
+      setLiveToast({
+        title: lang === "hi" ? "✓ क्लाउड सिंक पूर्ण" : "✓ Live Cloud Synced",
+        body: lang === "hi" ? "सभी अपडेट एडमिन पोर्टल से जुड़ चुके हैं।" : "All updates are synced with Admin.",
+        url: pathname || "/app",
+      });
+    } else {
+      const err = getLastPushError();
+      setLiveToast({
+        title: lang === "hi" ? "⚠️ सिंक अटका हुआ है" : "⚠️ Cloud Sync Issue",
+        body:
+          err?.message ||
+          (lang === "hi"
+            ? "सर्वर से संपर्क नहीं हो सका या दोबारा लॉगिन आवश्यक है।"
+            : "Unable to reach server or re-login required."),
+        url: pathname || "/app",
+      });
+    }
+    setTimeout(() => setLiveToast(null), 4500);
   };
 
   if (isLoading) {

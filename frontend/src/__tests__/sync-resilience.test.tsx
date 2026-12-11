@@ -11,6 +11,7 @@ import {
   forceSyncNow,
   getLastPushError,
   hasPendingCloudPush,
+  isSyncOfflineOrPending,
   setSyncToken,
 } from "@/lib/syncEngine";
 
@@ -280,5 +281,45 @@ describe("Employee -> Admin Cloud Sync Resilience", () => {
     expect(expiredSpy).toHaveBeenCalledTimes(1);
 
     window.removeEventListener("wcrm_auth_expired", expiredSpy);
+  });
+
+  it("clears stale pending push flag when pullStoreFromCloud succeeds with no missing local changes", async () => {
+    localStorage.setItem("wcrm_pending_cloud_push", "1");
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        employees: [{ id: "2", code: "E001", name: "Raj", department: "Operations" }],
+        orders: [],
+        tasks: [],
+      })
+    );
+
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        version: 30,
+        updated_at: "2026-12-11T08:00:00Z",
+        data: {
+          employees: [{ id: "2", code: "E001", name: "Raj", department: "Operations" }],
+          orders: [],
+          tasks: [],
+          activeShifts: {},
+        },
+      }),
+    }) as unknown as typeof fetch;
+
+    const ok = await forceSyncNow();
+    expect(ok).toBe(true);
+    expect(hasPendingCloudPush()).toBe(false);
+    expect(isSyncOfflineOrPending()).toBe(false);
+  });
+
+  it("reports clear 401 diagnostic when forceSyncNow runs without syncToken", async () => {
+    setSyncToken(null);
+    const ok = await forceSyncNow();
+    expect(ok).toBe(false);
+    expect(getLastPushError()?.status).toBe(401);
+    expect(getLastPushError()?.message).toMatch(/sign in/i);
   });
 });

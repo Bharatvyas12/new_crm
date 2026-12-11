@@ -432,13 +432,20 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
         // Fast version check
         try {
           const controller = new AbortController();
-          const timeout = setTimeout(() => controller.abort(), 8000);
+          const timeout = setTimeout(() => controller.abort(), 15000);
 
-          const verRes = await fetch(`${baseUrl}/sync/version?_t=${Date.now()}`, {
+          let verRes = await fetch(`${baseUrl}/sync/version?_t=${Date.now()}`, {
             cache: "no-store",
             headers: getSyncHeaders(),
             signal: controller.signal,
           });
+          if (verRes.status >= 502 && baseUrl !== DIRECT_RENDER_URL) {
+            verRes = await fetch(`${DIRECT_RENDER_URL}/sync/version?_t=${Date.now()}`, {
+              cache: "no-store",
+              headers: getSyncHeaders(),
+              signal: controller.signal,
+            });
+          }
           clearTimeout(timeout);
 
           if (verRes.status === 401) {
@@ -728,8 +735,15 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
           // Push merged state back to cloud so server catches up immediately without losing any device's data
           setTimeout(() => {
             const fullStore = { ...prevStore, ...payload.data };
-            pushStoreToCloud(fullStore, { deletedOrderIds: Array.from(localDeletedOrdersSet) });
+            void pushStoreToCloud(fullStore, { deletedOrderIds: Array.from(localDeletedOrdersSet) });
           }, 300);
+        } else if (!activePushPromise && hasPendingCloudPush()) {
+          setPendingCloudPush(false);
+          lastPushSucceeded = true;
+          lastPushError = null;
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new Event("wcrm_sync_health"));
+          }
         }
 
         // Server-authoritative device lock & on-demand location ping state
@@ -993,7 +1007,17 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
  * Force manual immediate synchronization
  */
 export const forceSyncNow = async (): Promise<boolean> => {
-  if (typeof window !== "undefined" && hasPendingCloudPush()) {
+  if (typeof window === "undefined") return false;
+  if (!getSyncToken()) {
+    lastPushError = {
+      status: 401,
+      message: "Sync session missing or expired — please log out and sign in once.",
+    };
+    lastPushSucceeded = false;
+    window.dispatchEvent(new Event("wcrm_sync_health"));
+    return false;
+  }
+  if (hasPendingCloudPush()) {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
@@ -1002,7 +1026,9 @@ export const forceSyncNow = async (): Promise<boolean> => {
     } catch {}
   }
   const data = await pullStoreFromCloud(true);
-  return data !== null || (!hasPendingCloudPush() && isCloudOnline);
+  const ok = (data !== null || isCloudOnline) && !hasPendingCloudPush() && lastPushSucceeded;
+  window.dispatchEvent(new Event("wcrm_sync_health"));
+  return ok;
 };
 
 /**
