@@ -409,6 +409,7 @@ export interface ActiveShiftState {
   accuracyM?: number;
   lastActivityTimestamp?: number;
   lastActivityDescription?: string;
+  reopenedTimestamp?: number;
   _updatedTimestamp?: number;
 }
 
@@ -2542,6 +2543,64 @@ export const resetShiftForEmployeeInStore = (employeeCode: string) => {
   return false;
 };
 
+export const reopenEmployeeShiftInStore = (employeeCode: string, employeeName?: string): boolean => {
+  const store = getCRMStore();
+  if (!store.activeShifts) store.activeShifts = {};
+  const upperCode = (employeeCode || "").trim().toUpperCase();
+  const cleanName = (employeeName || "").trim().toLowerCase();
+  const todayStr = new Date().toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
+  const nowTs = Date.now();
+
+  let shift = findActiveShiftInStore(store, employeeCode, employeeName);
+  const existingAttIdx = (store.attendance || []).findIndex(
+    (a) =>
+      ((a.employeeCode || "").trim().toUpperCase() === upperCode ||
+        (cleanName && (a.employeeName || "").trim().toLowerCase() === cleanName)) &&
+      (a.date === todayStr || (a.date && a.date.includes(todayStr.split(",")[0])))
+  );
+  const attRow = existingAttIdx >= 0 ? store.attendance[existingAttIdx] : null;
+
+  if (!shift && attRow) {
+    shift = {
+      employeeCode: upperCode || attRow.employeeCode,
+      employeeName: employeeName || attRow.employeeName || "Staff",
+      department: attRow.department || "Operations",
+      shiftState: "ACTIVE",
+      checkInTime: attRow.checkIn && attRow.checkIn !== "—" ? attRow.checkIn : "09:00 AM",
+      checkInTimestamp: nowTs - 60_000,
+      totalBreakSeconds: 0,
+      date: todayStr,
+      distanceM: attRow.distanceM ?? 0,
+    };
+  }
+  if (!shift) return false;
+
+  shift.shiftState = "ACTIVE";
+  delete shift.checkOutTime;
+  delete shift.checkOutTimestamp;
+  shift.reopenedTimestamp = nowTs;
+  shift._updatedTimestamp = nowTs;
+  shift.lastActivityTimestamp = nowTs;
+  shift.lastActivityDescription = "Shift Reopened by Admin";
+
+  store.activeShifts[shift.employeeCode] = shift;
+  if (upperCode && upperCode !== shift.employeeCode) {
+    store.activeShifts[upperCode] = shift;
+  }
+
+  if (existingAttIdx >= 0 && attRow) {
+    store.attendance[existingAttIdx] = {
+      ...attRow,
+      checkOut: "—",
+      status: "Present",
+      classification: "PARTIAL_DAY",
+    };
+  }
+
+  saveCRMStore(store);
+  return true;
+};
+
 export const updateAttendanceRecordInStore = (record: AttendanceRecord) => {
   const store = getCRMStore();
   const index = store.attendance.findIndex((a) => a.id === record.id);
@@ -2550,6 +2609,28 @@ export const updateAttendanceRecordInStore = (record: AttendanceRecord) => {
   } else {
     store.attendance = [record, ...store.attendance];
   }
+
+  // If Admin clears checkOut on today's record, also reopen any COMPLETED activeShift so employee phone resumes
+  const todayStr = new Date().toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
+  const isToday = record.date === todayStr || (record.date && record.date.includes(todayStr.split(",")[0]));
+  const isClearedCheckout = !record.checkOut || record.checkOut === "—" || record.checkOut.trim() === "";
+  if (isToday && isClearedCheckout && record.status !== "Absent") {
+    const shift = findActiveShiftInStore(store, record.employeeCode, record.employeeName);
+    if (shift && shift.shiftState === "COMPLETED") {
+      const nowTs = Date.now();
+      shift.shiftState = record.status === "On Break" ? "ON_BREAK" : "ACTIVE";
+      delete shift.checkOutTime;
+      delete shift.checkOutTimestamp;
+      shift.reopenedTimestamp = nowTs;
+      shift._updatedTimestamp = nowTs;
+      shift.lastActivityTimestamp = nowTs;
+      shift.lastActivityDescription = "Shift Reopened by Admin";
+      const upperCode = (record.employeeCode || "").trim().toUpperCase();
+      store.activeShifts[shift.employeeCode] = shift;
+      if (upperCode) store.activeShifts[upperCode] = shift;
+    }
+  }
+
   saveCRMStore(store);
   return true;
 };

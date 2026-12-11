@@ -286,5 +286,20 @@ describe("Frontend QA & UX Suite", () => {
       await screen.findByRole("status", { name: /partial day checked out/i })
     ).toBeInTheDocument();
     expect(screen.queryByText(/present \(active shift\)/i)).not.toBeInTheDocument();
+
+    // Admin clicks Reopen -> ConfirmDialog -> shift resumes ACTIVE cleanly
+    const reopenBtn = screen.getByRole("button", { name: /reopen shift for bharat vyas/i });
+    fireEvent.click(reopenBtn);
+
+    const confirmBtn = await screen.findByRole("button", { name: /^reopen shift$/i });
+    fireEvent.click(confirmBtn);
+
+    expect(
+      await screen.findByRole("status", { name: /present active shift/i })
+    ).toBeInTheDocument();
+    const updatedStore = JSON.parse(localStorage.getItem("wcrm_unified_store_v5") || "{}");
+    expect(updatedStore.activeShifts.E001.shiftState).toBe("ACTIVE");
+    expect(updatedStore.activeShifts.E001.checkOutTime).toBeUndefined();
+    expect(updatedStore.activeShifts.E001.reopenedTimestamp).toBeGreaterThan(0);
   });
 });

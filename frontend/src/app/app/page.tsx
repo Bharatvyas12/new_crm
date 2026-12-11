@@ -31,6 +31,7 @@ import {
 import { useAuth } from "@/lib/hooks/use-auth";
 import { useLanguage } from "@/lib/i18n";
 import { PhoneNotificationBanner } from "@/components/PhoneNotificationBanner";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import {
   getCRMStore,
   applyAdvanceInStore,
@@ -72,6 +73,7 @@ export default function EmployeeHomePage() {
   const [showAdvanceModal, setShowAdvanceModal] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [showScannerModal, setShowScannerModal] = useState(false);
+  const [showCheckOutConfirm, setShowCheckOutConfirm] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const [qrInput, setQrInput] = useState("");
@@ -526,6 +528,24 @@ export default function EmployeeHomePage() {
 
   return (
     <div className="space-y-6 font-sans pb-12">
+      <ConfirmDialog
+        open={showCheckOutConfirm}
+        title={lang === "hi" ? "चेक-आउट की पुष्टि करें" : "Confirm Shift Check Out"}
+        description={
+          lang === "hi"
+            ? "क्या आप आज की शिफ्ट समाप्त करके चेक-आउट करना चाहते हैं? चेक-आउट के बाद शिफ्ट केवल एडमिन ही पुनः शुरू (Reopen) कर पाएंगे।"
+            : "Are you sure you want to end today's shift and check out? Once checked out, only Admin can reopen your shift."
+        }
+        confirmLabel={lang === "hi" ? "हाँ, चेक-आउट करें" : "Yes, Check Out"}
+        cancelLabel={lang === "hi" ? "रद्द करें" : "Cancel"}
+        variant="danger"
+        onConfirm={() => {
+          setShowCheckOutConfirm(false);
+          void handleCheckOut();
+        }}
+        onCancel={() => setShowCheckOutConfirm(false)}
+      />
+
       {/* Toast */}
       {toastMessage && (
         <div className="fixed top-16 inset-x-4 z-50 max-w-md mx-auto bg-slate-900 text-white px-4 py-3 rounded-2xl shadow-2xl border border-slate-700 flex items-center gap-3 animate-in fade-in slide-in-from-top-4">
@@ -670,7 +690,7 @@ export default function EmployeeHomePage() {
               </button>
               <button
                 type="button"
-                onClick={handleCheckOut}
+                onClick={() => setShowCheckOutConfirm(true)}
                 className="min-h-[46px] py-3 bg-white hover:bg-slate-100 text-red-600 rounded-2xl font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-sm"
               >
                 <LogOut size={16} />

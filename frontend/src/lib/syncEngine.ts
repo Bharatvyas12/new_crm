@@ -677,14 +677,25 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
               const lState = String(lObj.shiftState || "");
               const lOutTs = Number(lObj.checkOutTimestamp || 0);
               const sOutTs = Number(currentServerShift?.checkOutTimestamp || 0);
+              const lReopen = Number(lObj.reopenedTimestamp || 0);
+              const sReopen = Number(currentServerShift?.reopenedTimestamp || 0);
+              const serverIsFreshReopen = sReopen > lReopen && sReopen > lOutTs;
+              const localIsFreshReopen = lReopen > sReopen && lReopen > sOutTs;
               const shouldKeepLocal =
-                !currentServerShift ||
-                lTs > sTs ||
-                (lTs === sTs && lOutTs > sOutTs) ||
-                (lTs === sTs && (lState === "COMPLETED" || sState !== "COMPLETED"));
+                !serverIsFreshReopen &&
+                (!currentServerShift ||
+                  lTs > sTs ||
+                  localIsFreshReopen ||
+                  (lTs === sTs && lOutTs > sOutTs) ||
+                  (lTs === sTs && (lState === "COMPLETED" || sState !== "COMPLETED")));
               if (shouldKeepLocal) {
                 mergedShifts[k] = l;
-                if (!currentServerShift || lTs > sTs || (lTs === sTs && lState === "COMPLETED" && sState !== "COMPLETED")) {
+                if (
+                  !currentServerShift ||
+                  lTs > sTs ||
+                  localIsFreshReopen ||
+                  (lTs === sTs && lState === "COMPLETED" && sState !== "COMPLETED")
+                ) {
                   hasLocalShiftToSync = true;
                 }
               }

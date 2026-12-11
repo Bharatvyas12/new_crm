@@ -250,3 +250,66 @@ def test_gps_checkin_inside_geofence_allowed_and_outside_rejected(isolated_clien
     ).json()["data"]
     assert admin_view["activeShifts"]["E001"]["shiftState"] == "ACTIVE"
     assert admin_view["activeShifts"]["E001"]["latitude"] == pytest.approx(shop_lat)
+
+
+def test_admin_can_reopen_completed_shift_while_employee_cannot_self_reopen(isolated_client: TestClient):
+    emp_token, adm_token = _login_tokens(isolated_client)
+    today_str = datetime.now().strftime("%b %d, %Y")
+    ci_ts = 1700000000000
+    co_ts = 1700003600000
+
+    # Employee checks out -> shift COMPLETED
+    emp_store = isolated_client.get(
+        "/api/v1/sync/store",
+        headers={"X-Sync-Token": emp_token},
+    ).json()["data"]
+    completed_shift = {
+        "employeeCode": "E001",
+        "employeeName": "Bharat vyas",
+        "department": "Operations",
+        "shiftState": "COMPLETED",
+        "checkInTime": "09:00 AM",
+        "checkInTimestamp": ci_ts,
+        "checkOutTime": "10:00 AM",
+        "checkOutTimestamp": co_ts,
+        "totalBreakSeconds": 0,
+        "date": today_str,
+        "distanceM": 0,
+        "verifiedViaQR": True,
+    }
+    res1 = isolated_client.post(
+        "/api/v1/sync/store",
+        headers={"X-Sync-Token": emp_token},
+        json={"data": {**emp_store, "activeShifts": {"E001": completed_shift}}, "client_version": 1},
+    )
+    assert res1.status_code == 200
+
+    # Employee cannot self-reopen COMPLETED shift
+    spoof_reopen = {
+        **completed_shift,
+        "shiftState": "ACTIVE",
+        "reopenedTimestamp": co_ts + 5000,
+    }
+    spoof_reopen.pop("checkOutTime", None)
+    spoof_reopen.pop("checkOutTimestamp", None)
+    res2 = isolated_client.post(
+        "/api/v1/sync/store",
+        headers={"X-Sync-Token": emp_token},
+        json={"data": {**emp_store, "activeShifts": {"E001": spoof_reopen}}, "client_version": 2},
+    )
+    assert res2.status_code == 200
+    assert res2.json()["data"]["activeShifts"]["E001"]["shiftState"] == "COMPLETED"
+
+    # Admin CAN reopen COMPLETED shift
+    adm_store = isolated_client.get(
+        "/api/v1/sync/store",
+        headers={"X-Sync-Token": adm_token},
+    ).json()["data"]
+    res3 = isolated_client.post(
+        "/api/v1/sync/store",
+        headers={"X-Sync-Token": adm_token},
+        json={"data": {**adm_store, "activeShifts": {"E001": spoof_reopen}}, "client_version": 3},
+    )
+    assert res3.status_code == 200
+    assert res3.json()["data"]["activeShifts"]["E001"]["shiftState"] == "ACTIVE"
+    assert res3.json()["data"]["activeShifts"]["E001"]["reopenedTimestamp"] == co_ts + 5000

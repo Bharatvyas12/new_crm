@@ -451,4 +451,56 @@ describe("Employee Panel Security, Logic & UX Suite", () => {
       expect(screen.getByText(/1 staff idle 2h\+ on duty/i)).toBeInTheDocument();
     });
   });
+
+  it("requires confirmation popup before Check Out completes employee shift", async () => {
+    const todayStr = new Date().toLocaleDateString("en-US", {
+      month: "short",
+      day: "2-digit",
+      year: "numeric",
+    });
+    localStorage.setItem(
+      "wcrm_unified_store_v5",
+      JSON.stringify({
+        employees: [{ id: "2", code: "E001", name: "Raj", department: "Operations" }],
+        activeShifts: {
+          E001: {
+            employeeCode: "E001",
+            employeeName: "Raj",
+            department: "Operations",
+            shiftState: "ACTIVE",
+            checkInTime: "09:00 AM",
+            checkInTimestamp: Date.now() - 1800_000,
+            totalBreakSeconds: 0,
+            date: todayStr,
+            distanceM: 0,
+            verifiedViaQR: true,
+          },
+        },
+        tasks: [],
+        orders: [],
+      })
+    );
+
+    render(<EmployeeHomePage />);
+
+    const checkOutBtn = await screen.findByRole("button", { name: /^check out$/i });
+    fireEvent.click(checkOutBtn);
+
+    // Must prompt before completing checkout
+    expect(await screen.findByText(/confirm shift check out/i)).toBeInTheDocument();
+
+    // Cancelling keeps shift ACTIVE
+    fireEvent.click(screen.getByRole("button", { name: /^cancel$/i }));
+    const afterCancel = JSON.parse(localStorage.getItem("wcrm_unified_store_v5") || "{}");
+    expect(afterCancel.activeShifts.E001.shiftState).toBe("ACTIVE");
+
+    // Confirming completes checkout
+    fireEvent.click(screen.getByRole("button", { name: /^check out$/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /yes, check out/i }));
+
+    await waitFor(() => {
+      const afterConfirm = JSON.parse(localStorage.getItem("wcrm_unified_store_v5") || "{}");
+      expect(afterConfirm.activeShifts.E001.shiftState).toBe("COMPLETED");
+    });
+  });
 });

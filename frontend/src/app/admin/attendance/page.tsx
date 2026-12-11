@@ -16,12 +16,14 @@ import {
   QrCode,
   ChevronLeft,
   ChevronRight,
+  RotateCcw,
 } from "lucide-react";
 import {
   getCRMStore,
   subscribeToCRMStore,
   updateAttendanceRecordInStore,
   autoCheckOutAllActiveEmployeesInStore,
+  reopenEmployeeShiftInStore,
   AttendanceRecord,
   ActiveShiftState,
   EmployeeItem,
@@ -29,6 +31,7 @@ import {
   getEmployeeLiveStatus,
   isShiftForToday,
 } from "@/lib/store";
+import { pushStoreToCloud } from "@/lib/syncEngine";
 import { useToast } from "@/lib/providers/toast-provider";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
@@ -62,7 +65,8 @@ export default function AdminAttendanceRegisterPage() {
   const [requiredDailyHours, setRequiredDailyHours] = useState(10);
   const [allowedBreakMinutes, setAllowedBreakMinutes] = useState(60);
   const [isSyncingLive, setIsSyncingLive] = useState(false);
-  const [confirmAction, setConfirmAction] = useState<"DAY_OFF" | "RESET_CACHE" | null>(null);
+  const [confirmAction, setConfirmAction] = useState<"DAY_OFF" | "RESET_CACHE" | "REOPEN_SHIFT" | null>(null);
+  const [reopenTarget, setReopenTarget] = useState<{ employeeCode: string; employeeName: string } | null>(null);
 
   const loadRecords = useCallback(
     (sourceStore?: CRMStoreData) => {
@@ -306,12 +310,24 @@ export default function AdminAttendanceRegisterPage() {
     if (confirmAction === "DAY_OFF") {
       const res = autoCheckOutAllActiveEmployeesInStore();
       if (res.checkedOutCount > 0) {
+        await pushStoreToCloud(getCRMStore());
         showToast(
           `✓ Day Off: ${res.checkedOutCount} कर्मचारियों का ऑटो चेक-आउट (${res.checkOutTime}) दर्ज हुआ।`
         );
       } else {
         showToast("✓ सभी कर्मचारी पहले से चेक-आउट हैं या कोई खुला चेक-इन नहीं था।", { type: "info" });
       }
+      setConfirmAction(null);
+    } else if (confirmAction === "REOPEN_SHIFT" && reopenTarget) {
+      const ok = reopenEmployeeShiftInStore(reopenTarget.employeeCode, reopenTarget.employeeName);
+      if (ok) {
+        await pushStoreToCloud(getCRMStore());
+        loadRecords();
+        showToast(`✓ ${reopenTarget.employeeName} (${reopenTarget.employeeCode}) की शिफ्ट पुनः चालू (Reopened) कर दी गई!`);
+      } else {
+        showToast("Could not locate shift to reopen.", { type: "error" });
+      }
+      setReopenTarget(null);
       setConfirmAction(null);
     } else if (confirmAction === "RESET_CACHE") {
       setConfirmAction(null);
@@ -320,10 +336,12 @@ export default function AdminAttendanceRegisterPage() {
     }
   };
 
-  const handleSaveEdit = (e: React.FormEvent) => {
+  const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingRecord) return;
     updateAttendanceRecordInStore(editingRecord);
+    await pushStoreToCloud(getCRMStore());
+    loadRecords();
     showToast(`✓ Attendance for ${editingRecord.employeeName} updated and saved.`);
     setEditingRecord(null);
   };
@@ -427,17 +445,30 @@ export default function AdminAttendanceRegisterPage() {
         title={
           confirmAction === "DAY_OFF"
             ? "Confirm Day Off Auto-Checkout"
+            : confirmAction === "REOPEN_SHIFT"
+            ? `Reopen Shift for ${reopenTarget?.employeeName || "Employee"}`
             : "Purge Local Cache & Resync"
         }
         description={
           confirmAction === "DAY_OFF"
             ? "जिन कर्मचारियों ने आज चेक-आउट नहीं किया था, उनका ऑटो चेक-आउट अभी दर्ज हो जाएगा। जिन्होंने पहले ही चेक-आउट कर लिया है, उनका समय सुरक्षित रहेगा।"
+            : confirmAction === "REOPEN_SHIFT"
+            ? `क्या आप ${reopenTarget?.employeeName || "इस कर्मचारी"} (${reopenTarget?.employeeCode || ""}) का गलती से हुआ चेक-आउट हटाकर शिफ्ट वापस Active (चालू) करना चाहते हैं?`
             : "क्या आप ब्राउज़र कैश साफ करके क्लाउड से 100% फ्रेश डेटा लोड करना चाहते हैं?"
         }
-        confirmLabel={confirmAction === "DAY_OFF" ? "Run Auto-Checkout" : "Purge & Sync"}
-        variant="danger"
+        confirmLabel={
+          confirmAction === "DAY_OFF"
+            ? "Run Auto-Checkout"
+            : confirmAction === "REOPEN_SHIFT"
+            ? "Reopen Shift"
+            : "Purge & Sync"
+        }
+        variant={confirmAction === "REOPEN_SHIFT" ? "primary" : "danger"}
         onConfirm={handleConfirmAction}
-        onCancel={() => setConfirmAction(null)}
+        onCancel={() => {
+          setConfirmAction(null);
+          setReopenTarget(null);
+        }}
       />
 
       {/* Header */}
@@ -757,15 +788,44 @@ export default function AdminAttendanceRegisterPage() {
                         : UI_STRINGS.EMPTY_VALUE}
                     </td>
                     <td className="py-3.5 px-5 text-right">
-                      <button
-                        type="button"
-                        aria-label={`Edit attendance for ${row.employeeName}`}
-                        onClick={() => setEditingRecord(row)}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 text-slate-700 rounded-xl text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
-                      >
-                        <Edit2 size={12} aria-hidden="true" />
-                        <span>Edit & Save</span>
-                      </button>
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        {formatCRMDate(new Date(), "MMM dd, yyyy") ===
+                          formatCRMDate(
+                            new Date(
+                              Number(selectedDate.split("-")[0]),
+                              Number(selectedDate.split("-")[1]) - 1,
+                              Number(selectedDate.split("-")[2])
+                            ),
+                            "MMM dd, yyyy"
+                          ) &&
+                          (row.shiftState === "COMPLETED" ||
+                            (row.checkOut && row.checkOut !== UI_STRINGS.EMPTY_VALUE)) && (
+                            <button
+                              type="button"
+                              aria-label={`Reopen shift for ${row.employeeName}`}
+                              onClick={() => {
+                                setReopenTarget({
+                                  employeeCode: row.employeeCode,
+                                  employeeName: row.employeeName,
+                                });
+                                setConfirmAction("REOPEN_SHIFT");
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 cursor-pointer"
+                            >
+                              <RotateCcw size={12} aria-hidden="true" />
+                              <span>Reopen</span>
+                            </button>
+                          )}
+                        <button
+                          type="button"
+                          aria-label={`Edit attendance for ${row.employeeName}`}
+                          onClick={() => setEditingRecord(row)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 text-slate-700 rounded-xl text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary cursor-pointer"
+                        >
+                          <Edit2 size={12} aria-hidden="true" />
+                          <span>Edit & Save</span>
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))

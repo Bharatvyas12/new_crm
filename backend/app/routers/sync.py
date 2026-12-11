@@ -957,11 +957,20 @@ def _merge_active_shifts(existing_shifts: dict, incoming_shifts: dict) -> dict:
                 if existing and isinstance(existing, dict):
                     existing_ts = float(existing.get("checkInTimestamp") or 0)
                     existing_state = str(existing.get("shiftState") or "")
-                    if shift_ts > existing_ts or (
-                        shift_ts == existing_ts
-                        and (shift_state == "COMPLETED" or existing_state != "COMPLETED")
-                    ):
+                    in_reopened = float(shift.get("reopenedTimestamp") or 0)
+                    ex_reopened = float(existing.get("reopenedTimestamp") or 0)
+                    ex_out = float(existing.get("checkOutTimestamp") or 0)
+                    in_out = float(shift.get("checkOutTimestamp") or 0)
+
+                    if shift_ts > existing_ts:
                         merged[emp_code] = shift
+                    elif shift_ts == existing_ts:
+                        if in_reopened > ex_reopened and in_reopened > ex_out:
+                            merged[emp_code] = shift
+                        elif ex_reopened > in_reopened and ex_reopened > in_out:
+                            pass  # Keep Admin-reopened active shift
+                        elif shift_state == "COMPLETED" or existing_state != "COMPLETED":
+                            merged[emp_code] = shift
                 else:
                     merged[emp_code] = shift
 
@@ -1022,6 +1031,8 @@ def _reconcile_active_shifts_and_attendance(data: Dict[str, Any]) -> None:
                 existing = attendance[att_map[key]]
                 if isinstance(existing, dict):
                     existing["status"] = "On Break" if shift.get("shiftState") == "ON_BREAK" else "Present"
+                    if shift.get("reopenedTimestamp") and not shift.get("checkOutTime"):
+                        existing["checkOut"] = "—"
                     if shift.get("checkInTime"):
                         existing["checkIn"] = shift["checkInTime"]
                     if shift.get("distanceM") is not None:
@@ -1570,6 +1581,12 @@ def _enforce_employee_sync_guards(
         if sh_code != caller_code:
             continue
         prev_sh = existing_shifts.get(k) or existing_shifts.get(sh_code)
+        if prev_sh and isinstance(prev_sh, dict):
+            # Non-admin employees cannot self-reopen a COMPLETED shift or spoof reopenedTimestamp
+            if prev_sh.get("shiftState") == "COMPLETED" and str(sh.get("date") or "") == str(prev_sh.get("date") or ""):
+                sh = prev_sh
+            elif "reopenedTimestamp" in sh and sh.get("reopenedTimestamp") != prev_sh.get("reopenedTimestamp"):
+                sh = {**sh, "reopenedTimestamp": prev_sh.get("reopenedTimestamp")}
         is_new_checkin = not prev_sh or prev_sh.get("date") != sh.get("date")
         if is_new_checkin and sh.get("shiftState") == "ACTIVE":
             qr_ok = bool(sh.get("verifiedViaQR"))
