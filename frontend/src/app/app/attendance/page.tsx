@@ -7,11 +7,12 @@ import {
   getCRMStore,
   subscribeToCRMStore,
   checkInEmployeeInStore,
+  rollbackRejectedShiftInStore,
   isValidShopQrToken,
   AttendanceRecord,
   CorrectionItem,
 } from "@/lib/store";
-import { pushStoreToCloud } from "@/lib/syncEngine";
+import { pushStoreToCloud, getLastPushError } from "@/lib/syncEngine";
 import { useAuth } from "@/lib/hooks/use-auth";
 import { useLanguage } from "@/lib/i18n";
 
@@ -129,6 +130,7 @@ export default function EmployeeAttendancePage() {
       employeeCode: employeeCode || "E001",
       employeeName: user?.full_name || user?.name || "Staff",
       department,
+      distanceM: coords ? undefined : 0,
       verifiedViaQR: true,
       latitude: coords?.latitude,
       longitude: coords?.longitude,
@@ -136,6 +138,23 @@ export default function EmployeeAttendancePage() {
     });
 
     const synced = await pushStoreToCloud(getCRMStore());
+    if (!synced) {
+      const err = getLastPushError();
+      if (err?.status === 400) {
+        rollbackRejectedShiftInStore(employeeCode || "E001");
+        showNotice(err.message || "Check-in rejected by server validation.", true);
+        return;
+      }
+      if (err?.status === 401) {
+        showNotice(
+          lang === "hi"
+            ? "सेशन समाप्त हो गया है — कृपया दोबारा लॉगिन करें।"
+            : "Session expired — please sign in again to sync.",
+          true
+        );
+        return;
+      }
+    }
     showNotice(
       synced
         ? lang === "hi"

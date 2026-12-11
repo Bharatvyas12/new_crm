@@ -44,10 +44,11 @@ import {
   isTaskAssignedToEmployee,
   isValidShopQrToken,
   updateEmployeePasswordInStore,
+  rollbackRejectedShiftInStore,
   EmployeeItem,
   AdvanceRequest,
 } from "@/lib/store";
-import { pushStoreToCloud, changePasswordViaSync } from "@/lib/syncEngine";
+import { pushStoreToCloud, changePasswordViaSync, getLastPushError } from "@/lib/syncEngine";
 import { subscribeToWebPush } from "@/lib/phoneNotifications";
 
 export default function EmployeeHomePage() {
@@ -338,7 +339,7 @@ export default function EmployeeHomePage() {
       employeeCode: effectiveCode,
       employeeName: effectiveName,
       department: currentEmployeeProfile?.department || "Operations",
-      distanceM: distanceMeters ?? 15,
+      distanceM: distanceMeters ?? (isQrValid ? 0 : 15),
       verifiedViaQR: isQrValid,
       latitude: userCoords?.lat,
       longitude: userCoords?.lng,
@@ -350,6 +351,26 @@ export default function EmployeeHomePage() {
     setShowCheckInModal(false);
 
     const synced = await pushStoreToCloud(getCRMStore());
+    if (!synced) {
+      const err = getLastPushError();
+      if (err?.status === 400) {
+        rollbackRejectedShiftInStore(effectiveCode);
+        setShiftState("NOT_STARTED");
+        setCheckInTime("—");
+        setSecondsElapsed(0);
+        setShowCheckInModal(true);
+        setCheckInError(err.message || "Check-in rejected by server validation.");
+        return;
+      }
+      if (err?.status === 401) {
+        showToast(
+          lang === "hi"
+            ? "⚠️ सेशन समाप्त हो गया है — कृपया दोबारा लॉगिन करें।"
+            : "⚠️ Session expired — please sign in again to sync."
+        );
+        return;
+      }
+    }
     showToast(
       synced
         ? `✓ Check-In confirmed at ${shift.checkInTime} (${isQrValid ? "Shop QR Verified" : `GPS Verified: ${distanceMeters}m`})!`

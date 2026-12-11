@@ -375,7 +375,7 @@ def _sanitize_tasks(tasks_list: list) -> list:
         if isinstance(raw_files, list):
             valid_files = []
             for f in raw_files[:5]:
-                if isinstance(f, str) and len(f) <= 600000:
+                if isinstance(f, str) and len(f) <= 1200000:
                     if f.startswith("data:image/") or f.startswith("https://") or f.startswith("http://"):
                         valid_files.append(f)
             if valid_files:
@@ -650,8 +650,44 @@ def _merge_item_lists(existing_list: list, incoming_list: list, key_field: str =
                 if item_id in del_set or item.get("isDeleted"):
                     merged_map.pop(item_id, None)
                 else:
-                    if item_id in merged_map and "receiptPhoto" in merged_map[item_id] and not item.get("receiptPhoto"):
-                        item["receiptPhoto"] = merged_map[item_id]["receiptPhoto"]
+                    existing_item = merged_map.get(item_id)
+                    if isinstance(existing_item, dict):
+                        ex_ts = existing_item.get("_updatedTimestamp")
+                        in_ts = item.get("_updatedTimestamp")
+                        if isinstance(ex_ts, (int, float)) and isinstance(in_ts, (int, float)) and ex_ts > in_ts:
+                            # Existing server entry is strictly newer than incoming stale push
+                            continue
+
+                        item = dict(item)
+                        # Preserve existing server media when client prunes old heavy base64 images
+                        if "receiptPhoto" in existing_item and (
+                            not item.get("receiptPhoto") or item.get("receiptPhoto") in ("__synced_media__", "uploaded_slip.jpg")
+                        ):
+                            item["receiptPhoto"] = existing_item["receiptPhoto"]
+                        if "receiptPhotos" in existing_item and (
+                            not item.get("receiptPhotos")
+                            or (
+                                isinstance(item.get("receiptPhotos"), list)
+                                and any(p == "__synced_media__" for p in item["receiptPhotos"])
+                            )
+                        ):
+                            item["receiptPhotos"] = existing_item["receiptPhotos"]
+                        if "podPhoto" in existing_item and (
+                            not item.get("podPhoto") or item.get("podPhoto") == "__synced_media__"
+                        ):
+                            item["podPhoto"] = existing_item["podPhoto"]
+                        if "evidenceFile" in existing_item and (
+                            not item.get("evidenceFile") or item.get("evidenceFile") == "__synced_media__"
+                        ):
+                            item["evidenceFile"] = existing_item["evidenceFile"]
+                        if "evidenceFiles" in existing_item and (
+                            not item.get("evidenceFiles")
+                            or (
+                                isinstance(item.get("evidenceFiles"), list)
+                                and any(p == "__synced_media__" for p in item["evidenceFiles"])
+                            )
+                        ):
+                            item["evidenceFiles"] = existing_item["evidenceFiles"]
                     merged_map[item_id] = item
 
     items = list(merged_map.values())
@@ -1809,8 +1845,7 @@ async def get_cloud_store(request: Request):
     """Returns role-redacted real-time CRM store to authenticated sync clients."""
     actor = await get_sync_actor(request)
     async with _store_lock:
-        if not _store_cache or not _store_cache.get("employees"):
-            _load_store_from_disk()
+        await _ensure_store_loaded()
         _reconcile_active_shifts_and_attendance(_store_cache)
         redacted = _redact_store_for_actor(_store_cache, actor)
         return {

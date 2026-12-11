@@ -8,12 +8,31 @@ const VERSION_KEY = "wcrm_store_version_v5";
 const UPDATED_AT_KEY = "wcrm_store_updated_at_v5";
 const SYNC_TOKEN_KEY = "wcrm_sync_token";
 const DEVICE_ID_KEY = "wcrm_device_id";
+const PENDING_PUSH_KEY = "wcrm_pending_cloud_push";
 let isSyncing = false;
 let hasCompletedCloudPull = false;
 let lastPushSucceeded = true;
+let lastPushError: { status?: number; message?: string } | null = null;
+
+export const getLastPushError = () => lastPushError;
+export const hasPendingCloudPush = (): boolean => {
+  if (typeof window === "undefined") return false;
+  try {
+    return localStorage.getItem(PENDING_PUSH_KEY) === "1";
+  } catch {
+    return false;
+  }
+};
+const setPendingCloudPush = (pending: boolean) => {
+  if (typeof window === "undefined") return;
+  try {
+    if (pending) localStorage.setItem(PENDING_PUSH_KEY, "1");
+    else localStorage.removeItem(PENDING_PUSH_KEY);
+  } catch {}
+};
 
 export const hasCloudSyncedThisSession = (): boolean => hasCompletedCloudPull;
-export const isSyncOfflineOrPending = (): boolean => !isCloudOnline || !lastPushSucceeded;
+export const isSyncOfflineOrPending = (): boolean => !isCloudOnline || !lastPushSucceeded || hasPendingCloudPush();
 
 export const getOrCreateDeviceId = (): string => {
   if (typeof window === "undefined") return "";
@@ -133,14 +152,62 @@ export const playLiveSoundNotification = () => {
   } catch {}
 };
 
-/**
- * Pushes local CRM store updates to the cloud backend
- */
-export const pushStoreToCloud = async (
+const compactOldMediaForWire = (storeData: CRMStoreData): CRMStoreData => {
+  const now = Date.now();
+  const isFreshEdit = (ts?: unknown) => typeof ts === "number" && now - ts < 60_000;
+
+  const orders = (storeData.orders || []).map((o) => {
+    if (!o || typeof o !== "object") return o;
+    if (isFreshEdit(o._updatedTimestamp || o._createdTimestamp)) return o;
+    const copy = { ...o };
+    if (typeof copy.receiptPhoto === "string" && copy.receiptPhoto.length > 50_000) {
+      copy.receiptPhoto = "__synced_media__";
+    }
+    if (Array.isArray(copy.receiptPhotos)) {
+      copy.receiptPhotos = copy.receiptPhotos.map((p) =>
+        typeof p === "string" && p.length > 50_000 ? "__synced_media__" : p
+      );
+    }
+    if (typeof copy.podPhoto === "string" && copy.podPhoto.length > 50_000) {
+      copy.podPhoto = "__synced_media__";
+    }
+    return copy;
+  });
+
+  const tasks = (storeData.tasks || []).map((t) => {
+    if (!t || typeof t !== "object") return t;
+    if (isFreshEdit(t._updatedTimestamp)) return t;
+    const copy = { ...t };
+    if (typeof copy.evidenceFile === "string" && copy.evidenceFile.length > 50_000) {
+      copy.evidenceFile = "__synced_media__";
+    }
+    if (Array.isArray(copy.evidenceFiles)) {
+      copy.evidenceFiles = copy.evidenceFiles.map((p) =>
+        typeof p === "string" && p.length > 50_000 ? "__synced_media__" : p
+      );
+    }
+    return copy;
+  });
+
+  return { ...storeData, orders, tasks };
+};
+
+let activePushPromise: Promise<boolean> | null = null;
+let queuedPush: {
+  storeData: CRMStoreData;
+  options?: { deletedTaskIds?: string[]; deletedOrderIds?: string[] };
+  resolvers: Array<(ok: boolean) => void>;
+} | null = null;
+
+const executePushStoreToCloud = async (
   storeData: CRMStoreData,
-  options?: { deletedTaskIds?: string[]; deletedOrderIds?: string[] }
+  options?: { deletedTaskIds?: string[]; deletedOrderIds?: string[] },
+  retriedLegacyShiftCleanup: boolean = false
 ): Promise<boolean> => {
   if (typeof window === "undefined") return false;
+  lastPushError = null;
+  setPendingCloudPush(true);
+
   try {
     const baseUrl = getApiBaseUrl();
     const currentVersion = getLocalStoreVersion();
@@ -158,49 +225,49 @@ export const pushStoreToCloud = async (
     })();
     const allDeletedOrders = Array.from(new Set([...localDeletedOrders, ...(options?.deletedOrderIds || [])]));
 
-    // Include tombstones in orders payload so backend explicitly purges them & prune huge base64
-    const cleanOrders = (storeData.orders || []).filter(
+    const compacted = compactOldMediaForWire(storeData);
+    // Include tombstones in orders payload so backend explicitly purges them
+    const cleanOrders = (compacted.orders || []).filter(
       (o: any) => o && o.id && !allDeletedOrders.includes(o.id) && !o.isDeleted
-    ).map((o: any) => {
-      if (o.receiptPhoto && typeof o.receiptPhoto === "string" && o.receiptPhoto.length > 500) {
-        return { ...o, receiptPhoto: "uploaded_slip.jpg" };
-      }
-      return o;
-    });
+    );
     const tombstoneOrders = allDeletedOrders.map((id) => ({ id, isDeleted: true }));
     const outgoingData = {
-      ...storeData,
+      ...compacted,
       orders: [...cleanOrders, ...tombstoneOrders],
       deletedOrderIds: allDeletedOrders,
     };
+
+    const requestBody = JSON.stringify({
+      data: outgoingData,
+      client_version: currentVersion,
+      client_id: typeof navigator !== "undefined" ? navigator.userAgent.substring(0, 50) : "client",
+      deleted_task_ids: options?.deletedTaskIds,
+      deleted_order_ids: allDeletedOrders,
+    });
 
     let response: Response;
     try {
       response = await fetch(`${baseUrl}/sync/store?_t=${Date.now()}`, {
         method: "POST",
         headers: getSyncHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({
-          data: outgoingData,
-          client_version: currentVersion,
-          client_id: typeof navigator !== "undefined" ? navigator.userAgent.substring(0, 50) : "client",
-          deleted_task_ids: options?.deletedTaskIds,
-          deleted_order_ids: allDeletedOrders,
-        }),
+        body: requestBody,
         signal: controller.signal,
       });
+      if ((response.status === 413 || response.status >= 500) && baseUrl !== DIRECT_RENDER_URL) {
+        response = await fetch(`${DIRECT_RENDER_URL}/sync/store?_t=${Date.now()}`, {
+          method: "POST",
+          headers: getSyncHeaders({ "Content-Type": "application/json" }),
+          body: requestBody,
+          signal: controller.signal,
+        });
+      }
     } catch (primaryErr) {
       if (baseUrl !== DIRECT_RENDER_URL) {
         // Fallback to direct Render URL if Vercel proxy rewrite encounters network glitch
         response = await fetch(`${DIRECT_RENDER_URL}/sync/store?_t=${Date.now()}`, {
           method: "POST",
           headers: getSyncHeaders({ "Content-Type": "application/json" }),
-          body: JSON.stringify({
-            data: outgoingData,
-            client_version: currentVersion,
-            client_id: typeof navigator !== "undefined" ? navigator.userAgent.substring(0, 50) : "client",
-            deleted_task_ids: options?.deletedTaskIds,
-            deleted_order_ids: allDeletedOrders,
-          }),
+          body: requestBody,
           signal: controller.signal,
         });
       } else {
@@ -210,16 +277,19 @@ export const pushStoreToCloud = async (
     clearTimeout(timeout);
 
     if (response.status === 401 && typeof window !== "undefined") {
-      if (getSyncToken()) {
-        setSyncToken(null);
-        window.dispatchEvent(new Event("wcrm_auth_expired"));
-      }
+      lastPushError = { status: 401, message: "Session expired. Please sign in again." };
+      lastPushSucceeded = false;
+      setSyncToken(null);
+      window.dispatchEvent(new Event("wcrm_sync_health"));
+      window.dispatchEvent(new Event("wcrm_auth_expired"));
       return false;
     }
 
     if (response.ok) {
       isCloudOnline = true;
       lastPushSucceeded = true;
+      lastPushError = null;
+      setPendingCloudPush(false);
       if (typeof window !== "undefined") {
         window.dispatchEvent(new Event("wcrm_sync_health"));
       }
@@ -231,7 +301,7 @@ export const pushStoreToCloud = async (
         lastKnownUpdatedAt = result.updated_at;
         localStorage.setItem(UPDATED_AT_KEY, result.updated_at);
       }
-      if (result.data && typeof result.data === "object") {
+      if (!queuedPush && result.data && typeof result.data === "object") {
         const serverDeleted = Array.isArray(result.data.deletedOrderIds) ? result.data.deletedOrderIds : [];
         const mergedDeleted = Array.from(new Set([...allDeletedOrders, ...serverDeleted]));
         const delSet = new Set(mergedDeleted);
@@ -251,8 +321,43 @@ export const pushStoreToCloud = async (
       }
       return true;
     }
+
+    // Parse backend validation / error details honestly
+    const errBody = await response.json().catch(() => ({}));
+    const errDetail =
+      typeof errBody?.detail === "string"
+        ? errBody.detail
+        : errBody?.detail?.message || `Sync rejected (HTTP ${response.status})`;
+    lastPushError = { status: response.status, message: errDetail };
+    isCloudOnline = response.status < 500;
+
+    // Auto-recover if a pre-fix shift (no verifiedViaQR & no GPS coords) blocked an unrelated Task/Leave/Order push
+    if (
+      !retriedLegacyShiftCleanup &&
+      response.status === 400 &&
+      errDetail.includes("Check-in") &&
+      storeData.activeShifts &&
+      Object.keys(storeData.activeShifts).length > 0
+    ) {
+      const cleanedShifts: Record<string, any> = {};
+      let strippedLegacyShift = false;
+      for (const [k, sh] of Object.entries(storeData.activeShifts)) {
+        const hasQr = Boolean((sh as any)?.verifiedViaQR);
+        const hasGps = (sh as any)?.latitude != null && (sh as any)?.longitude != null;
+        if (!hasQr && !hasGps) {
+          strippedLegacyShift = true;
+        } else {
+          cleanedShifts[k] = sh;
+        }
+      }
+      if (strippedLegacyShift) {
+        const recoveredStore = { ...storeData, activeShifts: cleanedShifts };
+        return executePushStoreToCloud(recoveredStore, options, true);
+      }
+    }
   } catch (err) {
     console.debug("[SyncEngine] Push to cloud error:", err);
+    lastPushError = { message: "Network offline or cloud unreachable." };
     isCloudOnline = false;
   }
   lastPushSucceeded = false;
@@ -260,6 +365,48 @@ export const pushStoreToCloud = async (
     window.dispatchEvent(new Event("wcrm_sync_health"));
   }
   return false;
+};
+
+/**
+ * Pushes local CRM store updates to the cloud backend (single-flight serialized queue)
+ */
+export const pushStoreToCloud = async (
+  storeData: CRMStoreData,
+  options?: { deletedTaskIds?: string[]; deletedOrderIds?: string[] }
+): Promise<boolean> => {
+  if (typeof window === "undefined") return false;
+  if (activePushPromise) {
+    return new Promise<boolean>((resolve) => {
+      if (!queuedPush) {
+        queuedPush = { storeData, options, resolvers: [resolve] };
+      } else {
+        queuedPush.storeData = storeData;
+        if (options) queuedPush.options = options;
+        queuedPush.resolvers.push(resolve);
+      }
+    });
+  }
+
+  const runLoop = async (): Promise<boolean> => {
+    const firstResult = await executePushStoreToCloud(storeData, options);
+    while (queuedPush) {
+      const next = queuedPush;
+      queuedPush = null;
+      const latestRaw = localStorage.getItem(STORAGE_KEY);
+      let latestData = next.storeData;
+      try {
+        if (latestRaw) latestData = JSON.parse(latestRaw) as CRMStoreData;
+      } catch {}
+      const ok = await executePushStoreToCloud(latestData, next.options);
+      next.resolvers.forEach((r) => r(ok));
+    }
+    return firstResult;
+  };
+
+  activePushPromise = runLoop().finally(() => {
+    activePushPromise = null;
+  });
+  return activePushPromise;
 };
 
 /**
@@ -303,6 +450,17 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
           if (verRes.ok) {
             isCloudOnline = true;
             const verData = await verRes.json();
+            if (hasPendingCloudPush() && !activePushPromise) {
+              try {
+                const rawLocal = localStorage.getItem(STORAGE_KEY);
+                if (rawLocal) {
+                  void pushStoreToCloud(JSON.parse(rawLocal) as CRMStoreData);
+                }
+              } catch {}
+            } else if (!hasPendingCloudPush() && !lastPushSucceeded) {
+              lastPushSucceeded = true;
+              window.dispatchEvent(new Event("wcrm_sync_health"));
+            }
             // If server version AND updated_at matches local, skip downloading full store
             if (verData.version === localVersion && verData.updated_at === localUpdatedAt) {
               isSyncing = false;
@@ -405,18 +563,59 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
           (o: any) => o && o.id && !localDeletedOrdersSet.has(o.id) && !o.isDeleted
         );
 
-        // 2. Preserve ALL local valid orders that are not tombstoned
-        let hasLocalOrdersToSync = false;
-        if (prevStore && Array.isArray(prevStore.orders) && prevStore.orders.length > 0) {
-          const serverOrderIds = new Set((payload.data.orders || []).map((o: any) => o.id));
-          const validLocalOrders = prevStore.orders.filter((o: any) => {
-            return o && o.id && !serverOrderIds.has(o.id) && !o.isDeleted && !localDeletedOrdersSet.has(o.id);
-          });
-          if (validLocalOrders.length > 0) {
-            payload.data.orders = [...validLocalOrders, ...(payload.data.orders || [])];
-            hasLocalOrdersToSync = true;
+        const mergeCollectionPreferringNewer = <T extends { id?: string; _updatedTimestamp?: number }>(
+          serverList: T[] | undefined,
+          localList: T[] | undefined,
+          skipIds?: Set<string>
+        ): { items: T[]; hasLocalUpdates: boolean } => {
+          const sList = Array.isArray(serverList) ? serverList : [];
+          const lList = Array.isArray(localList) ? localList : [];
+          if (lList.length === 0) return { items: sList, hasLocalUpdates: false };
+
+          const localById = new Map<string, T>();
+          for (const item of lList) {
+            if (item && item.id && !(skipIds && skipIds.has(item.id))) {
+              localById.set(item.id, item);
+            }
           }
-        }
+
+          let hasLocalUpdates = false;
+          const serverIds = new Set<string>();
+          const merged = sList.map((sItem) => {
+            if (!sItem || !sItem.id) return sItem;
+            serverIds.add(sItem.id);
+            const lItem = localById.get(sItem.id);
+            if (!lItem) return sItem;
+            const lTs = typeof lItem._updatedTimestamp === "number" ? lItem._updatedTimestamp : 0;
+            const sTs = typeof sItem._updatedTimestamp === "number" ? sItem._updatedTimestamp : 0;
+            if (lTs > 0 && lTs > sTs) {
+              hasLocalUpdates = true;
+              return lItem;
+            }
+            return sItem;
+          });
+
+          const missingOnServer = lList.filter(
+            (lItem) =>
+              lItem &&
+              lItem.id &&
+              !serverIds.has(lItem.id) &&
+              !(skipIds && skipIds.has(lItem.id)) &&
+              !(lItem as { isDeleted?: boolean }).isDeleted
+          );
+          if (missingOnServer.length > 0) {
+            hasLocalUpdates = true;
+          }
+          return {
+            items: missingOnServer.length > 0 ? [...missingOnServer, ...merged] : merged,
+            hasLocalUpdates,
+          };
+        };
+
+        // 2. Preserve ALL local valid/newer orders that are not tombstoned
+        const ordMerge = mergeCollectionPreferringNewer(payload.data.orders, prevStore?.orders, localDeletedOrdersSet);
+        payload.data.orders = ordMerge.items;
+        const hasLocalOrdersToSync = ordMerge.hasLocalUpdates;
 
         // 3. Preserve attendance records & sync to cloud
         let hasLocalAttToSync = false;
@@ -478,60 +677,30 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
         }
         payload.data.activeShifts = mergedShifts;
 
-        // 5. Preserve tasks & sync to cloud
-        let hasLocalTasksToSync = false;
-        if (prevStore && Array.isArray(prevStore.tasks) && prevStore.tasks.length > 0) {
-          const serverTaskIds = new Set((payload.data.tasks || []).map((t: any) => t.id));
-          const validLocalTasks = prevStore.tasks.filter((t: any) => t && t.id && !serverTaskIds.has(t.id));
-          if (validLocalTasks.length > 0) {
-            payload.data.tasks = [...validLocalTasks, ...(payload.data.tasks || [])];
-            hasLocalTasksToSync = true;
-          }
-        }
+        // 5. Preserve tasks (new + newer edits) & sync to cloud
+        const taskMerge = mergeCollectionPreferringNewer(payload.data.tasks, prevStore?.tasks);
+        payload.data.tasks = taskMerge.items;
+        const hasLocalTasksToSync = taskMerge.hasLocalUpdates;
 
-        // 6. Preserve leaves & sync to cloud (prevents employee leaves from being wiped by polling)
-        let hasLocalLeavesToSync = false;
-        if (prevStore && Array.isArray(prevStore.leaves) && prevStore.leaves.length > 0) {
-          const serverLeaveIds = new Set((payload.data.leaves || []).map((l: any) => l.id));
-          const validLocalLeaves = prevStore.leaves.filter((l: any) => l && l.id && !serverLeaveIds.has(l.id));
-          if (validLocalLeaves.length > 0) {
-            payload.data.leaves = [...validLocalLeaves, ...(payload.data.leaves || [])];
-            hasLocalLeavesToSync = true;
-          }
-        }
+        // 6. Preserve leaves (new + newer edits) & sync to cloud
+        const leaveMerge = mergeCollectionPreferringNewer(payload.data.leaves, prevStore?.leaves);
+        payload.data.leaves = leaveMerge.items;
+        const hasLocalLeavesToSync = leaveMerge.hasLocalUpdates;
 
-        // 7. Preserve complaints & sync to cloud
-        let hasLocalComplaintsToSync = false;
-        if (prevStore && Array.isArray(prevStore.complaints) && prevStore.complaints.length > 0) {
-          const serverCompIds = new Set((payload.data.complaints || []).map((c: any) => c.id));
-          const validLocalComplaints = prevStore.complaints.filter((c: any) => c && c.id && !serverCompIds.has(c.id));
-          if (validLocalComplaints.length > 0) {
-            payload.data.complaints = [...validLocalComplaints, ...(payload.data.complaints || [])];
-            hasLocalComplaintsToSync = true;
-          }
-        }
+        // 7. Preserve complaints (new + newer replies) & sync to cloud
+        const compMerge = mergeCollectionPreferringNewer(payload.data.complaints, prevStore?.complaints);
+        payload.data.complaints = compMerge.items;
+        const hasLocalComplaintsToSync = compMerge.hasLocalUpdates;
 
-        // 8. Preserve corrections & sync to cloud
-        let hasLocalCorrectionsToSync = false;
-        if (prevStore && Array.isArray(prevStore.corrections) && prevStore.corrections.length > 0) {
-          const serverCorrIds = new Set((payload.data.corrections || []).map((c: any) => c.id));
-          const validLocalCorrections = prevStore.corrections.filter((c: any) => c && c.id && !serverCorrIds.has(c.id));
-          if (validLocalCorrections.length > 0) {
-            payload.data.corrections = [...validLocalCorrections, ...(payload.data.corrections || [])];
-            hasLocalCorrectionsToSync = true;
-          }
-        }
+        // 8. Preserve corrections (new + newer edits) & sync to cloud
+        const corrMerge = mergeCollectionPreferringNewer(payload.data.corrections, prevStore?.corrections);
+        payload.data.corrections = corrMerge.items;
+        const hasLocalCorrectionsToSync = corrMerge.hasLocalUpdates;
 
-        // 9. Preserve advances & sync to cloud
-        let hasLocalAdvancesToSync = false;
-        if (prevStore && Array.isArray(prevStore.advances) && prevStore.advances.length > 0) {
-          const serverAdvIds = new Set((payload.data.advances || []).map((a: any) => a.id));
-          const validLocalAdvances = prevStore.advances.filter((a: any) => a && a.id && !serverAdvIds.has(a.id));
-          if (validLocalAdvances.length > 0) {
-            payload.data.advances = [...validLocalAdvances, ...(payload.data.advances || [])];
-            hasLocalAdvancesToSync = true;
-          }
-        }
+        // 9. Preserve advances (new + newer edits) & sync to cloud
+        const advMerge = mergeCollectionPreferringNewer(payload.data.advances, prevStore?.advances);
+        payload.data.advances = advMerge.items;
+        const hasLocalAdvancesToSync = advMerge.hasLocalUpdates;
 
         // 10. Preserve ledger
         if (prevStore && Array.isArray(prevStore.ledger) && prevStore.ledger.length > 0) {
@@ -824,8 +993,16 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
  * Force manual immediate synchronization
  */
 export const forceSyncNow = async (): Promise<boolean> => {
+  if (typeof window !== "undefined" && hasPendingCloudPush()) {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        await pushStoreToCloud(JSON.parse(raw) as CRMStoreData);
+      }
+    } catch {}
+  }
   const data = await pullStoreFromCloud(true);
-  return data !== null;
+  return data !== null || (!hasPendingCloudPush() && isCloudOnline);
 };
 
 /**
@@ -933,11 +1110,25 @@ export const syncLogin = async (params: {
       ...params,
       deviceId: params.deviceId || getOrCreateDeviceId(),
     };
-    const res = await fetch(`${getApiBaseUrl()}/sync/login`, {
+    const baseUrl = getApiBaseUrl();
+    const reqInit: RequestInit = {
       method: "POST",
       headers: { "Content-Type": "application/json", ...NO_CACHE_HEADERS },
       body: JSON.stringify(payload),
-    });
+    };
+    let res: Response;
+    try {
+      res = await fetch(`${baseUrl}/sync/login`, reqInit);
+      if (res.status >= 502 && baseUrl !== DIRECT_RENDER_URL) {
+        res = await fetch(`${DIRECT_RENDER_URL}/sync/login`, reqInit);
+      }
+    } catch (err) {
+      if (baseUrl !== DIRECT_RENDER_URL) {
+        res = await fetch(`${DIRECT_RENDER_URL}/sync/login`, reqInit);
+      } else {
+        throw err;
+      }
+    }
     const body = await res.json().catch(() => ({}));
     if (res.status === 409) {
       const detail = body?.detail && typeof body.detail === "object" ? body.detail : {};

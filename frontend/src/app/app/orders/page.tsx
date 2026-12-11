@@ -378,21 +378,26 @@ export default function EmployeeOrdersPage() {
   const myOrders = applyFiltersAndSort(rawMyOrders);
   const allOrders = applyFiltersAndSort(rawAllOrders);
 
-  const handleClaim = (order: OrderItem) => {
+  const handleClaim = async (order: OrderItem) => {
     claimOrderInStore(order.id, employeeName);
     setClaimedId(order.id);
+    const synced = await pushStoreToCloud(getCRMStore());
     showToast(
-      lang === "hi"
-        ? `✓ ऑर्डर ${order.orderCode} आपके नाम असाइन हुआ!`
-        : `✓ Order ${order.orderCode} claimed! Moved to "My Orders".`
+      synced
+        ? lang === "hi"
+          ? `✓ ऑर्डर ${order.orderCode} आपके नाम असाइन हुआ!`
+          : `✓ Order ${order.orderCode} claimed! Moved to "My Orders".`
+        : lang === "hi"
+        ? `⚠️ ऑर्डर ${order.orderCode} लोकल क्लेम हुआ (ऑफ़लाइन — सिंक बाकी)`
+        : `⚠️ Order ${order.orderCode} claimed locally (offline — sync pending)`
     );
     setTimeout(() => {
       setClaimedId(null);
       setTab("my");
-    }, 800);
+    }, 600);
   };
 
-  const advanceStatus = (order: OrderItem) => {
+  const advanceStatus = async (order: OrderItem) => {
     let nextStatus: OrderItem["status"] = order.status;
     if (order.status === "Claimed") nextStatus = "Packing";
     else if (order.status === "Packing") nextStatus = "Ready";
@@ -406,10 +411,15 @@ export default function EmployeeOrdersPage() {
     }
 
     updateOrderStatusInStore(order.id, nextStatus);
+    const synced = await pushStoreToCloud(getCRMStore());
     showToast(
-      lang === "hi"
-        ? `✓ ऑर्डर ${order.orderCode} की स्थिति अपडेट हुई: ${nextStatus}`
-        : `✓ Order ${order.orderCode} status updated to: ${nextStatus}`
+      synced
+        ? lang === "hi"
+          ? `✓ ऑर्डर ${order.orderCode} की स्थिति अपडेट हुई: ${nextStatus}`
+          : `✓ Order ${order.orderCode} status updated to: ${nextStatus}`
+        : lang === "hi"
+        ? `⚠️ ${order.orderCode} लोकल अपडेट हुआ (ऑफ़लाइन — सिंक बाकी)`
+        : `⚠️ ${order.orderCode} updated locally (offline — sync pending)`
     );
   };
 

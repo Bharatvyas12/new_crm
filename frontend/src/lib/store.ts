@@ -204,6 +204,7 @@ export interface AdvanceRequest {
   status: "Pending Approval" | "Disbursed" | "Rejected";
   requestedAt: string;
   disbursedAt?: string;
+  _updatedTimestamp?: number;
 }
 
 export interface LedgerEntry {
@@ -286,6 +287,7 @@ export interface CorrectionItem {
   reason: string;
   status: "Pending" | "Approved" | "Rejected";
   submittedAt: string;
+  _updatedTimestamp?: number;
 }
 
 export interface LeaveRequest {
@@ -303,6 +305,7 @@ export interface LeaveRequest {
   appliedAt: string;
   balanceRemaining: number;
   totalEntitlement: number;
+  _updatedTimestamp?: number;
 }
 
 export interface ComplaintComment {
@@ -326,6 +329,7 @@ export interface ComplaintItem {
   status: "OPEN" | "UNDER_INVESTIGATION" | "RESOLVED" | "REJECTED";
   createdAt: string;
   comments: ComplaintComment[];
+  _updatedTimestamp?: number;
 }
 
 export interface TaskItem {
@@ -341,6 +345,7 @@ export interface TaskItem {
   evidenceNote?: string;
   evidenceFile?: string;
   evidenceFiles?: string[];
+  _updatedTimestamp?: number;
 }
 
 export interface ActiveSessionItem {
@@ -398,11 +403,13 @@ export interface ActiveShiftState {
   totalBreakSeconds: number;
   date: string;
   distanceM: number;
+  verifiedViaQR?: boolean;
   latitude?: number;
   longitude?: number;
   accuracyM?: number;
   lastActivityTimestamp?: number;
   lastActivityDescription?: string;
+  _updatedTimestamp?: number;
 }
 
 export interface RoleItem {
@@ -1187,6 +1194,7 @@ export const submitCorrectionInStore = (data: {
     reason: data.reason,
     status: "Pending",
     submittedAt: "Just now",
+    _updatedTimestamp: Date.now(),
   };
   store.corrections = [newCorr, ...(store.corrections || [])];
   saveCRMStore(store);
@@ -1201,6 +1209,7 @@ export const updateCorrectionStatusInStore = (
   const corr = store.corrections.find((c) => c.id === correctionId);
   if (corr) {
     corr.status = newStatus;
+    corr._updatedTimestamp = Date.now();
     saveCRMStore(store);
     return true;
   }
@@ -1215,6 +1224,7 @@ export const updateLeaveStatusInStore = (
   const leave = store.leaves.find((l) => l.id === leaveId);
   if (leave) {
     leave.status = newStatus;
+    leave._updatedTimestamp = Date.now();
     if (newStatus === "APPROVED") {
       leave.balanceRemaining = Math.max(0, leave.balanceRemaining - leave.days);
     }
@@ -1254,6 +1264,7 @@ export const applyLeaveInStore = (data: {
     appliedAt: "Just now",
     balanceRemaining: Math.max(0, total - data.days),
     totalEntitlement: total,
+    _updatedTimestamp: Date.now(),
   };
 
   store.leaves = [newLeave, ...store.leaves];
@@ -1269,7 +1280,7 @@ export const cancelLeaveInStore = (leaveId: string, employeeCode: string): boole
   const lv = store.leaves[idx];
   if (lv.status !== "PENDING") return false;
   if (normCode && (lv.employeeCode || "").trim().toUpperCase() !== normCode) return false;
-  store.leaves[idx] = { ...lv, status: "CANCELLED" as LeaveRequest["status"] };
+  store.leaves[idx] = { ...lv, status: "CANCELLED" as LeaveRequest["status"], _updatedTimestamp: Date.now() };
   saveCRMStore(store);
   return true;
 };
@@ -1364,6 +1375,7 @@ export const createAdvanceRequestInStore = (data: {
     mode: data.mode,
     status: "Pending Approval",
     requestedAt: new Date().toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" }),
+    _updatedTimestamp: Date.now(),
   };
 
   store.advances = [newAdv, ...store.advances];
@@ -1393,6 +1405,7 @@ export const addComplaintInStore = (data: {
     visibility: data.visibility,
     priority: data.priority,
     status: "OPEN",
+    _updatedTimestamp: Date.now(),
     createdAt: new Date().toLocaleDateString("en-US", {
       month: "short",
       day: "2-digit",
@@ -1451,6 +1464,7 @@ export const addComplaintCommentInStore = (
       });
       if (newStatus) complaint.status = newStatus;
     }
+    complaint._updatedTimestamp = Date.now();
     saveCRMStore(store);
     return true;
   }
@@ -1907,6 +1921,7 @@ export const submitTaskEvidenceInStore = (
     task.evidenceNote = evidenceNote;
     task.evidenceFiles = filesArray.length > 0 ? filesArray : undefined;
     task.evidenceFile = filesArray[0];
+    task._updatedTimestamp = Date.now();
     _touchShiftActivityOnStore(store, task.assigneeCode || task.assignee || "", `Submitted Task: ${task.title}`);
     saveCRMStore(store);
     return true;
@@ -1930,6 +1945,7 @@ export const reviewTaskInStore = (
         task.evidenceNote = `[REJECTED: ${rejectReason}] Previous note: ${task.evidenceNote || ""}`;
       }
     }
+    task._updatedTimestamp = Date.now();
     saveCRMStore(store);
     return true;
   }
@@ -1941,6 +1957,7 @@ export const updateTaskStatusInStore = (taskId: string, status: TaskItem["status
   const task = store.tasks.find((t) => t.id === taskId);
   if (task) {
     task.status = status;
+    task._updatedTimestamp = Date.now();
     _touchShiftActivityOnStore(store, task.assigneeCode || task.assignee || "", `Task ${task.title} -> ${status}`);
     saveCRMStore(store);
     return true;
@@ -1984,12 +2001,14 @@ export const checkInEmployeeInStore = (data: {
     checkInTimestamp: Date.now(),
     totalBreakSeconds: 0,
     date: today,
-    distanceM: data.distanceM ?? 20,
+    distanceM: data.distanceM ?? (data.verifiedViaQR ? 0 : 20),
+    verifiedViaQR: Boolean(data.verifiedViaQR),
     latitude: data.latitude,
     longitude: data.longitude,
     accuracyM: data.accuracyM,
     lastActivityTimestamp: Date.now(),
     lastActivityDescription: "Shift Check-In",
+    _updatedTimestamp: Date.now(),
   };
 
   if (!store.activeShifts) store.activeShifts = {};
@@ -2034,6 +2053,36 @@ export const checkInEmployeeInStore = (data: {
 
   saveCRMStore(store);
   return activeShift;
+};
+
+export const rollbackRejectedShiftInStore = (employeeCode: string) => {
+  if (typeof window === "undefined") return;
+  const store = getCRMStore();
+  const cleanCode = (employeeCode || "").trim().toUpperCase();
+  const today = new Date().toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
+  if (store.activeShifts) {
+    for (const k of Object.keys(store.activeShifts)) {
+      const sh = store.activeShifts[k];
+      if (
+        k.trim().toUpperCase() === cleanCode ||
+        (sh && (sh.employeeCode || "").trim().toUpperCase() === cleanCode)
+      ) {
+        delete store.activeShifts[k];
+      }
+    }
+  }
+  store.attendance = (store.attendance || []).filter(
+    (a) =>
+      !(
+        (a.employeeCode || "").trim().toUpperCase() === cleanCode &&
+        (a.date === today || (a.date && a.date.includes(today.split(",")[0]))) &&
+        (!a.checkOut || a.checkOut === "—")
+      )
+  );
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+    window.dispatchEvent(new Event("wcrm_store_updated"));
+  } catch {}
 };
 
 /**

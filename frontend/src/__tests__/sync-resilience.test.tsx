@@ -1,0 +1,284 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import {
+  STORAGE_KEY,
+  checkInEmployeeInStore,
+  rollbackRejectedShiftInStore,
+  getCRMStore,
+} from "@/lib/store";
+import {
+  pushStoreToCloud,
+  pullStoreFromCloud,
+  forceSyncNow,
+  getLastPushError,
+  hasPendingCloudPush,
+  setSyncToken,
+} from "@/lib/syncEngine";
+
+describe("Employee -> Admin Cloud Sync Resilience", () => {
+  const origFetch = global.fetch;
+
+  beforeEach(() => {
+    localStorage.clear();
+    vi.restoreAllMocks();
+    setSyncToken("mock-emp-token");
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ version: 1, updated_at: "2026-12-11T07:00:00Z" }),
+    }) as unknown as typeof fetch;
+  });
+
+  afterEach(() => {
+    global.fetch = origFetch;
+  });
+
+  it("persists verifiedViaQR=true on QR check-in and supports rollbackRejectedShiftInStore", async () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        employees: [{ id: "2", code: "E001", name: "Raj", department: "Operations" }],
+        activeShifts: {},
+        attendance: [],
+      })
+    );
+
+    const shift = checkInEmployeeInStore({
+      employeeCode: "E001",
+      employeeName: "Raj",
+      verifiedViaQR: true,
+    });
+
+    expect(shift.verifiedViaQR).toBe(true);
+    expect(shift.distanceM).toBe(0);
+
+    const stored = getCRMStore();
+    expect(stored.activeShifts?.E001?.verifiedViaQR).toBe(true);
+    expect(
+      stored.attendance.some((a) => a.employeeCode === "E001" && a.checkOut === "—")
+    ).toBe(true);
+
+    // Flush any background saveCRMStore push before rolling back
+    await new Promise((r) => setTimeout(r, 20));
+
+    rollbackRejectedShiftInStore("E001");
+    const rolledBack = getCRMStore();
+    expect(rolledBack.activeShifts?.E001).toBeUndefined();
+    expect(
+      rolledBack.attendance.some((a) => a.employeeCode === "E001" && a.checkOut === "—")
+    ).toBe(false);
+  });
+
+  it("compacts old heavy media to __synced_media__, preserves fresh task photos, and falls back to Render on 413", async () => {
+    const now = Date.now();
+    const bigOldImg = "data:image/jpeg;base64," + "x".repeat(60_000);
+    const freshTaskImg = "data:image/jpeg;base64," + "y".repeat(60_000);
+
+    const storeData = {
+      ...getCRMStore(),
+      orders: [
+        {
+          id: "ord-old",
+          orderCode: "ORD-1",
+          customerName: "Old Shop",
+          phone: "9999999999",
+          address: "Road",
+          itemsCount: 1,
+          status: "Delivered" as const,
+          created: "Dec 01, 2026",
+          receiptPhoto: bigOldImg,
+          _updatedTimestamp: now - 5 * 60_000,
+        },
+      ],
+      tasks: [
+        {
+          id: "tsk-fresh",
+          title: "Upload Bay Photo",
+          priority: "High" as const,
+          status: "Submitted" as const,
+          due: "Today",
+          assignee: "Raj",
+          assigneeCode: "E001",
+          created: "Dec 11, 2026",
+          evidenceFile: freshTaskImg,
+          evidenceFiles: [freshTaskImg],
+          _updatedTimestamp: now,
+        },
+      ],
+    };
+
+    const fetchMock = vi.fn()
+      // First call to localhost/proxy returns 413
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 413,
+        json: async () => ({ detail: "Payload too large" }),
+      })
+      // Fallback call to DIRECT_RENDER_URL succeeds
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ version: 12, updated_at: "2026-12-11T07:30:00Z", data: storeData }),
+      });
+
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const ok = await pushStoreToCloud(storeData);
+    expect(ok).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[1][0])).toContain("https://new-crm-c339.onrender.com/api/v1/sync/store");
+
+    const sentPayload = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body));
+    expect(sentPayload.data.orders[0].receiptPhoto).toBe("__synced_media__");
+    expect(sentPayload.data.tasks[0].evidenceFiles[0]).toBe(freshTaskImg);
+    expect(hasPendingCloudPush()).toBe(false);
+  });
+
+  it("auto-recovers task sync when a legacy broken shift (no QR/no GPS) causes 400 Check-in rejection", async () => {
+    const todayStr = new Date().toLocaleDateString("en-US", {
+      month: "short",
+      day: "2-digit",
+      year: "numeric",
+    });
+
+    const storeWithLegacyShift = {
+      ...getCRMStore(),
+      activeShifts: {
+        E001: {
+          employeeCode: "E001",
+          employeeName: "Raj",
+          department: "Operations",
+          shiftState: "ACTIVE" as const,
+          checkInTime: "09:00 AM",
+          checkInTimestamp: Date.now(),
+          totalBreakSeconds: 0,
+          date: todayStr,
+          distanceM: 0,
+        },
+      },
+      tasks: [
+        {
+          id: "tsk-2",
+          title: "Stock Count",
+          priority: "Normal" as const,
+          status: "Submitted" as const,
+          due: "Today",
+          assignee: "Raj",
+          assigneeCode: "E001",
+          created: todayStr,
+          evidenceNote: "Done",
+          evidenceFile: "data:image/jpeg;base64,abc",
+          evidenceFiles: ["data:image/jpeg;base64,abc"],
+          _updatedTimestamp: Date.now(),
+        },
+      ],
+    };
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 400,
+        json: async () => ({ detail: "Check-in requires verified Shop QR or GPS coordinates within geofence" }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          version: 15,
+          updated_at: "2026-12-11T07:35:00Z",
+          data: { ...storeWithLegacyShift, activeShifts: {} },
+        }),
+      });
+
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const ok = await pushStoreToCloud(storeWithLegacyShift);
+    expect(ok).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const retryBody = JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body));
+    expect(retryBody.data.activeShifts).toEqual({});
+    expect(retryBody.data.tasks[0].status).toBe("Submitted");
+  });
+
+  it("preserves newer local task edits during pullStoreFromCloud and flushes pending push on forceSyncNow", async () => {
+    const newerLocalTs = Date.now();
+    const olderServerTs = newerLocalTs - 30_000;
+
+    localStorage.setItem("wcrm_pending_cloud_push", "1");
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        employees: [{ id: "2", code: "E001", name: "Raj", department: "Operations" }],
+        tasks: [
+          {
+            id: "tsk-sync-1",
+            title: "Unload Truck",
+            priority: "High",
+            status: "Submitted",
+            due: "Today",
+            assignee: "Raj",
+            assigneeCode: "E001",
+            created: "Dec 11, 2026",
+            evidenceFile: "data:image/jpeg;base64,localPhoto",
+            evidenceFiles: ["data:image/jpeg;base64,localPhoto"],
+            _updatedTimestamp: newerLocalTs,
+          },
+        ],
+      })
+    );
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        version: 20,
+        updated_at: "2026-12-11T07:40:00Z",
+        data: {
+          employees: [{ id: "2", code: "E001", name: "Raj", department: "Operations" }],
+          tasks: [
+            {
+              id: "tsk-sync-1",
+              title: "Unload Truck",
+              priority: "High",
+              status: "Assigned",
+              due: "Today",
+              assignee: "Raj",
+              assigneeCode: "E001",
+              created: "Dec 11, 2026",
+              _updatedTimestamp: olderServerTs,
+            },
+          ],
+          orders: [],
+          activeShifts: {},
+        },
+      }),
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const merged = await pullStoreFromCloud(true);
+    expect(merged?.tasks?.[0]?.status).toBe("Submitted");
+    expect(merged?.tasks?.[0]?.evidenceFiles).toEqual(["data:image/jpeg;base64,localPhoto"]);
+
+    const syncedOk = await forceSyncNow();
+    expect(syncedOk).toBe(true);
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).includes("/sync/store") && (c[1] as RequestInit)?.method === "POST")).toBe(true);
+  });
+
+  it("fires wcrm_auth_expired on 401 even when token was already empty", async () => {
+    setSyncToken(null);
+    const expiredSpy = vi.fn();
+    window.addEventListener("wcrm_auth_expired", expiredSpy);
+
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      json: async () => ({ detail: "Authentication required" }),
+    }) as unknown as typeof fetch;
+
+    const ok = await pushStoreToCloud(getCRMStore());
+    expect(ok).toBe(false);
+    expect(getLastPushError()?.status).toBe(401);
+    expect(expiredSpy).toHaveBeenCalledTimes(1);
+
+    window.removeEventListener("wcrm_auth_expired", expiredSpy);
+  });
+});

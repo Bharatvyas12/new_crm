@@ -64,10 +64,11 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    # Restrictive credentialed CORS using configured origins
+    # Restrictive credentialed CORS using configured origins (+ Vercel preview/production subdomains)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
+        allow_origin_regex=r"^https://new-crm.*\.vercel\.app$",
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-CSRF-Token", "X-Sync-Token", "Cache-Control", "Pragma", "Expires"],

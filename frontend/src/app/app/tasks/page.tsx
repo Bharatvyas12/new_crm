@@ -27,7 +27,7 @@ import {
   isTaskAssignedToEmployee,
   TaskItem,
 } from "@/lib/store";
-import { pushStoreToCloud } from "@/lib/syncEngine";
+import { pushStoreToCloud, getLastPushError } from "@/lib/syncEngine";
 
 type TaskFilterTab = "ALL" | "PENDING" | "SUBMITTED" | "COMPLETED";
 
@@ -53,7 +53,7 @@ function compressTaskImage(file: File): Promise<string> {
         const canvas = document.createElement("canvas");
         let width = img.width;
         let height = img.height;
-        const maxDim = 1000;
+        const maxDim = 900;
         if (width > height && width > maxDim) {
           height = Math.round((height * maxDim) / width);
           width = maxDim;
@@ -66,7 +66,7 @@ function compressTaskImage(file: File): Promise<string> {
         const ctx = canvas.getContext("2d");
         if (ctx) {
           ctx.drawImage(img, 0, 0, width, height);
-          resolve(canvas.toDataURL("image/jpeg", 0.7));
+          resolve(canvas.toDataURL("image/jpeg", 0.62));
         } else {
           resolve(dataUrl);
         }
@@ -241,11 +241,18 @@ export default function EmployeeTasksPage() {
       setEvidenceImages([]);
 
       const synced = await pushStoreToCloud(getCRMStore());
+      const pushErr = !synced ? getLastPushError() : null;
       showToast(
         synced
           ? lang === "hi"
             ? "✓ कार्य प्रमाण एडमिन समीक्षा के लिए भेजा गया!"
             : "✓ Task evidence submitted to Admin for review!"
+          : pushErr?.status === 401
+          ? lang === "hi"
+            ? "सेशन समाप्त — कृपया दोबारा लॉगिन करें।"
+            : "Session expired — please sign in again."
+          : pushErr?.message && pushErr.status && pushErr.status >= 400 && pushErr.status < 500
+          ? pushErr.message
           : lang === "hi"
           ? "प्रमाण डिवाइस पर सहेजा गया (ऑफ़लाइन — सिंक बाकी)।"
           : "Evidence saved locally (offline — sync pending)."
