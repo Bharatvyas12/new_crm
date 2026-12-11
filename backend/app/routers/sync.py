@@ -1612,8 +1612,17 @@ class SyncLoginPayload(BaseModel):
     deviceId: Optional[str] = None
 
 
+async def _persist_store_background() -> None:
+    try:
+        async with _store_lock:
+            await asyncio.to_thread(_save_store_to_disk)
+            await save_store_to_postgres()
+    except Exception as exc:
+        print(f"[Sync] Background login persist error: {exc}")
+
+
 @router.post("/login")
-async def sync_login(payload: SyncLoginPayload):
+async def sync_login(payload: SyncLoginPayload, background_tasks: BackgroundTasks = None):
     """Server-verified login for deployed PWA/web clients; issues signed syncToken and enforces single-device lock for employees."""
     global _store_version, _store_updated_at
     async with _store_lock:
@@ -1747,8 +1756,11 @@ async def sync_login(payload: SyncLoginPayload):
         active_sessions[emp_code] = session_obj
         _store_version += 1
         _store_updated_at = now_iso
-        _save_store_to_disk()
-        await save_store_to_postgres()
+        if background_tasks is not None:
+            background_tasks.add_task(_persist_store_background)
+        else:
+            await asyncio.to_thread(_save_store_to_disk)
+            await save_store_to_postgres()
 
         sync_token = _create_sync_token(emp_code, "EMPLOYEE", session_id=session_id)
         return {
@@ -2398,16 +2410,16 @@ class LocationRespondPayload(BaseModel):
 
 
 @router.post("/session/claim")
-async def claim_device_session(payload: SessionClaimPayload, request: Request):
+async def claim_device_session(payload: SessionClaimPayload, request: Request, background_tasks: BackgroundTasks = None):
     """Enforces strict single-device login lock for Employees; Admins remain unrestricted."""
     actor = await get_sync_actor(request)
     emp_code = (payload.employeeCode or "").strip().upper()
     if actor.get("role") != "ADMIN" and actor.get("code") != emp_code:
         raise HTTPException(status_code=403, detail="Cannot claim session for another employee")
-    return await _claim_device_session_impl(payload)
+    return await _claim_device_session_impl(payload, background_tasks)
 
 
-async def _claim_device_session_impl(payload: SessionClaimPayload):
+async def _claim_device_session_impl(payload: SessionClaimPayload, background_tasks: Optional[BackgroundTasks] = None):
     global _store_version, _store_updated_at
     emp_code = (payload.employeeCode or "").strip().upper()
     if not emp_code or not (payload.sessionId or "").strip():
@@ -2458,8 +2470,11 @@ async def _claim_device_session_impl(payload: SessionClaimPayload):
         active_sessions[emp_code] = session_obj
         _store_version += 1
         _store_updated_at = now_iso
-        _save_store_to_disk()
-        await save_store_to_postgres()
+        if background_tasks is not None:
+            background_tasks.add_task(_persist_store_background)
+        else:
+            await asyncio.to_thread(_save_store_to_disk)
+            await save_store_to_postgres()
         return {"status": "ok", "locked": True, "exempt": False, "session": session_obj}
 
 

@@ -51,7 +51,7 @@ import {
 } from "@/lib/store";
 import { compressImage } from "@/lib/imageCompressor";
 import { useLanguage } from "@/lib/i18n";
-import { forceSyncNow } from "@/lib/syncEngine";
+import { pullStoreFromCloud } from "@/lib/syncEngine";
 
 export default function OrdersPage() {
   const { lang, t } = useLanguage();
@@ -192,7 +192,7 @@ export default function OrdersPage() {
     };
     loadOrdersAndEmployees();
     const unsubscribe = subscribeToCRMStore(loadOrdersAndEmployees);
-    forceSyncNow();
+    void pullStoreFromCloud(false);
     return () => unsubscribe();
   }, []);
 

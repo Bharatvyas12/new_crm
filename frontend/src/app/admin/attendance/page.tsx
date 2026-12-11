@@ -531,7 +531,7 @@ export default function AdminAttendanceRegisterPage() {
               showToast("Syncing Live Register with Cloud...", { type: "info", duration: 2500 });
               try {
                 const { pullStoreFromCloud } = await import("@/lib/syncEngine");
-                const cloudData = await pullStoreFromCloud(true);
+                const cloudData = await pullStoreFromCloud(true, true);
                 if (cloudData) {
                   loadRecords(cloudData);
                 } else {

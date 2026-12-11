@@ -30,6 +30,7 @@ import {
   ShieldCheck,
   Globe,
   RefreshCw,
+  Loader2,
 } from "lucide-react";
 import { useAuth } from "@/lib/hooks/use-auth";
 import { useLanguage } from "@/lib/i18n";
@@ -207,6 +208,18 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
   const [isAdminUnlocked, setIsAdminUnlocked] = useState<boolean>(false);
   const [navBadges, setNavBadges] = useState<Record<string, NavBadgeInfo>>({});
   const [liveToast, setLiveToast] = useState<{ title: string; body: string; url: string } | null>(null);
+  const [navigatingToHref, setNavigatingToHref] = useState<string | null>(null);
+  const navTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingHref = navigatingToHref && navigatingToHref !== pathname ? navigatingToHref : null;
+
+  const startRouteFeedback = (href: string) => {
+    if (href === pathname) return;
+    setNavigatingToHref(href);
+    if (navTimeoutRef.current) clearTimeout(navTimeoutRef.current);
+    navTimeoutRef.current = setTimeout(() => {
+      setNavigatingToHref(null);
+    }, 8000);
+  };
 
   React.useEffect(() => {
     if (typeof window !== "undefined") {
@@ -219,7 +232,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         setIsAdminUnlocked(unlocked);
         initCloudSync();
         if (unlocked) {
-          void pullStoreFromCloud(true);
+          void pullStoreFromCloud(false);
           void ensureWebPushSubscribed("ADMIN");
         }
       });
@@ -285,7 +298,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         sessionStorage.setItem("wcrm_admin_unlocked", "true");
         setIsAdminUnlocked(true);
         void ensureWebPushSubscribed("ADMIN");
-        void pullStoreFromCloud(true);
+        void pullStoreFromCloud(false);
         login(syncRes.user);
         setIsSubmitting(false);
         return;
@@ -443,7 +456,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
                 className="w-full py-3.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-sm font-bold shadow-lg shadow-blue-600/25 transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
               >
                 <span>{isSubmitting ? "Verifying..." : lang === "hi" ? "सत्यापित करें व एडमिन खोलें" : "Authenticate & Open Admin"}</span>
-                <ArrowRight size={16} />
+                {isSubmitting ? <Loader2 size={16} className="animate-spin" /> : <ArrowRight size={16} />}
               </button>
             </form>
 
@@ -465,6 +478,15 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
   // 3. Authenticated Admin Interface
   return (
     <div className="min-h-screen bg-[#f8fafc] text-slate-900 flex font-sans">
+      {pendingHref && (
+        <div
+          role="progressbar"
+          aria-label="Loading section"
+          className="fixed top-0 inset-x-0 z-[100] h-1 bg-blue-100 overflow-hidden pointer-events-none"
+        >
+          <div className="h-full w-2/5 bg-[#1a73e8] rounded-full animate-pulse" />
+        </div>
+      )}
       {/* Mobile Drawer Backdrop */}
       {mobileOpen && (
         <div
@@ -516,6 +538,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
                   const isActive =
                     pathname === item.href ||
                     (item.href !== "/admin" && pathname.startsWith(item.href));
+                  const isPendingNav = pendingHref === item.href;
                   const Icon = item.icon;
                   const liveBadge = navBadges[item.href];
 
@@ -523,24 +546,31 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
                     <Link
                       key={item.href}
                       href={item.href}
-                      onClick={() => setMobileOpen(false)}
+                      onClick={() => {
+                        setMobileOpen(false);
+                        startRouteFeedback(item.href);
+                      }}
                       className={cn(
                         "flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold transition-all group",
-                        isActive
+                        isActive || isPendingNav
                           ? "bg-blue-50 text-[#1a73e8] font-bold shadow-2xs"
                           : "text-slate-600 hover:text-slate-900 hover:bg-slate-50"
                       )}
                     >
                       <div className="flex items-center gap-2.5">
-                        <Icon
-                          size={16}
-                          className={cn(
-                            "transition-colors",
-                            isActive
-                              ? "text-[#1a73e8]"
-                              : "text-slate-600 group-hover:text-slate-600"
-                          )}
-                        />
+                        {isPendingNav ? (
+                          <Loader2 size={16} className="animate-spin text-[#1a73e8]" />
+                        ) : (
+                          <Icon
+                            size={16}
+                            className={cn(
+                              "transition-colors",
+                              isActive
+                                ? "text-[#1a73e8]"
+                                : "text-slate-600 group-hover:text-slate-600"
+                            )}
+                          />
+                        )}
                         <span>{t(item.labelKey, item.defaultLabel)}</span>
                       </div>
                       {(liveBadge?.count || liveBadge?.dot) && (

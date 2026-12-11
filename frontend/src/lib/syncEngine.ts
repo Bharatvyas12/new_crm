@@ -11,6 +11,8 @@ const DEVICE_ID_KEY = "wcrm_device_id";
 const PENDING_PUSH_KEY = "wcrm_pending_cloud_push";
 let isSyncing = false;
 let hasCompletedCloudPull = false;
+let lastFullPullAt = 0;
+let lastFullPullToken = "";
 let lastPushSucceeded = true;
 let lastPushError: { status?: number; message?: string } | null = null;
 
@@ -414,10 +416,21 @@ export const pushStoreToCloud = async (
  */
 let activePullPromise: Promise<CRMStoreData | null> | null = null;
 
-export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMStoreData | null> => {
+export const pullStoreFromCloud = async (force: boolean = false, bypassThrottle: boolean = false): Promise<CRMStoreData | null> => {
   if (typeof window === "undefined") return null;
-  if (!getSyncToken()) return null;
-  if (!force && activePullPromise) {
+  const currentToken = getSyncToken() || "";
+  if (!currentToken) return null;
+  const effectiveForce =
+    force &&
+    !bypassThrottle &&
+    hasCompletedCloudPull &&
+    lastFullPullAt > 0 &&
+    lastFullPullToken === currentToken &&
+    Date.now() - lastFullPullAt < 10000
+      ? false
+      : force;
+
+  if (!effectiveForce && activePullPromise) {
     return activePullPromise;
   }
 
@@ -428,7 +441,7 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
       const localVersion = getLocalStoreVersion();
       const localUpdatedAt = localStorage.getItem(UPDATED_AT_KEY) || "";
 
-      if (!force) {
+      if (!effectiveForce) {
         // Fast version check
         try {
           const controller = new AbortController();
@@ -515,6 +528,8 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
     if (response.ok) {
       isCloudOnline = true;
       hasCompletedCloudPull = true;
+      lastFullPullAt = Date.now();
+      lastFullPullToken = getSyncToken() || "";
       lastPushSucceeded = true;
       if (typeof window !== "undefined") {
         window.dispatchEvent(new Event("wcrm_sync_health"));
@@ -1045,7 +1060,7 @@ export const forceSyncNow = async (): Promise<boolean> => {
       }
     } catch {}
   }
-  const data = await pullStoreFromCloud(true);
+  const data = await pullStoreFromCloud(true, true);
   const ok = (data !== null || isCloudOnline) && !hasPendingCloudPush() && lastPushSucceeded;
   window.dispatchEvent(new Event("wcrm_sync_health"));
   return ok;

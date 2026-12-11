@@ -15,7 +15,7 @@ import {
   getOrCreateDeviceId,
 } from "@/lib/syncEngine";
 import { unlockAudio, ensureWebPushSubscribed } from "@/lib/phoneNotifications";
-import { ArrowRight, ShieldCheck, AlertTriangle, RefreshCw } from "lucide-react";
+import { ArrowRight, ShieldCheck, AlertTriangle, RefreshCw, Loader2 } from "lucide-react";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -115,8 +115,7 @@ export default function LoginPage() {
       }
       login(res.user);
       void ensureWebPushSubscribed("ADMIN");
-      void pullStoreFromCloud(true);
-      setIsSubmitting(false);
+      void pullStoreFromCloud(false);
       router.push("/admin");
       return;
     }
@@ -124,17 +123,19 @@ export default function LoginPage() {
     if (res.sessionId && typeof window !== "undefined") {
       localStorage.setItem("wcrm_lock_verified", res.sessionId);
     }
-    registerActiveSessionInStore({
-      employeeCode: res.user.employee_id,
-      employeeName: res.user.name,
-      deviceName,
-      deviceId,
-      sessionId: res.sessionId,
-    });
+    registerActiveSessionInStore(
+      {
+        employeeCode: res.user.employee_id,
+        employeeName: res.user.name,
+        deviceName,
+        deviceId,
+        sessionId: res.sessionId,
+      },
+      { skipCloudPush: true }
+    );
     login(res.user);
     void ensureWebPushSubscribed(res.user.employee_id);
-    void pullStoreFromCloud(true);
-    setIsSubmitting(false);
+    void pullStoreFromCloud(false);
     router.push("/app");
   };
 
@@ -226,7 +227,7 @@ export default function LoginPage() {
               className="w-full py-3.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-sm font-bold shadow-lg shadow-blue-600/25 transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
             >
               <span>{isSubmitting ? "Verifying..." : lang === "hi" ? "लॉगिन करें" : "Sign In to Workspace"}</span>
-              <ArrowRight size={16} />
+              {isSubmitting ? <Loader2 size={16} className="animate-spin" /> : <ArrowRight size={16} />}
             </button>
           </form>
 

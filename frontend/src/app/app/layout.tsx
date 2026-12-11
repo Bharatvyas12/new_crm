@@ -17,6 +17,7 @@ import {
   WifiOff,
   X,
   ChevronRight,
+  Loader2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useLanguage } from "@/lib/i18n";
@@ -100,6 +101,18 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
   const [syncOffline, setSyncOffline] = useState(false);
   const [isManualSyncing, setIsManualSyncing] = useState(false);
   const respondedLocReqRef = useRef<string | null>(null);
+  const [navigatingToHref, setNavigatingToHref] = useState<string | null>(null);
+  const navTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingHref = navigatingToHref && navigatingToHref !== pathname ? navigatingToHref : null;
+
+  const startRouteFeedback = (href: string) => {
+    if (href === pathname) return;
+    setNavigatingToHref(href);
+    if (navTimeoutRef.current) clearTimeout(navTimeoutRef.current);
+    navTimeoutRef.current = setTimeout(() => {
+      setNavigatingToHref(null);
+    }, 8000);
+  };
 
   useEffect(() => {
     if (!isLoading && !user) {
@@ -475,6 +488,15 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
 
   return (
     <div className="min-h-screen bg-[#f8fafc] text-slate-900 flex flex-col font-sans relative overflow-x-hidden">
+      {pendingHref && (
+        <div
+          role="progressbar"
+          aria-label="Loading section"
+          className="fixed top-0 inset-x-0 z-[100] h-1 bg-blue-100 overflow-hidden pointer-events-none"
+        >
+          <div className="h-full w-2/5 bg-[#1a73e8] rounded-full animate-pulse" />
+        </div>
+      )}
       {liveToast && (
         <Link
           href={liveToast.url}
@@ -549,6 +571,7 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
         <div className="flex items-center justify-around h-16 px-1">
           {employeeNav.map((item) => {
             const isActive = pathname === item.href;
+            const isPendingNav = pendingHref === item.href;
             const Icon = item.icon;
             const badgeCount = item.badgeKey === "orders" ? ordersBadgeCount : 0;
             const hasDot =
@@ -561,16 +584,21 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
               <Link
                 key={item.href}
                 href={item.href}
+                onClick={() => startRouteFeedback(item.href)}
                 className={cn(
                   "flex flex-col items-center justify-center flex-1 py-1.5 min-h-[44px] transition-colors text-center cursor-pointer relative",
-                  isActive ? "text-[#1a73e8] font-bold" : "text-slate-500 hover:text-slate-900"
+                  isActive || isPendingNav ? "text-[#1a73e8] font-bold" : "text-slate-500 hover:text-slate-900"
                 )}
               >
-                {isActive && (
+                {(isActive || isPendingNav) && (
                   <span className="absolute top-0 inset-x-4 h-0.5 bg-[#1a73e8] rounded-b-full" />
                 )}
                 <div className="relative">
-                  <Icon size={20} className={cn("mb-0.5", isActive && "stroke-[2.5px]")} />
+                  {isPendingNav ? (
+                    <Loader2 size={20} className="mb-0.5 animate-spin text-[#1a73e8]" />
+                  ) : (
+                    <Icon size={20} className={cn("mb-0.5", isActive && "stroke-[2.5px]")} />
+                  )}
                   {badgeCount > 0 ? (
                     <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 bg-red-600 text-white border border-white rounded-full text-[9px] font-extrabold flex items-center justify-center shadow-xs font-mono">
                       {badgeCount > 9 ? "9+" : badgeCount}
@@ -643,7 +671,10 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
             <div className="space-y-2">
               <Link
                 href="/app/payroll"
-                onClick={() => setShowServicesSheet(false)}
+                onClick={() => {
+                  setShowServicesSheet(false);
+                  startRouteFeedback("/app/payroll");
+                }}
                 className="flex items-center justify-between p-3.5 rounded-2xl border border-slate-200 hover:border-indigo-300 bg-indigo-50/40 transition-colors"
               >
                 <div className="flex items-center gap-3">
@@ -670,7 +701,10 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
 
               <Link
                 href="/app/leaves"
-                onClick={() => setShowServicesSheet(false)}
+                onClick={() => {
+                  setShowServicesSheet(false);
+                  startRouteFeedback("/app/leaves");
+                }}
                 className="flex items-center justify-between p-3.5 rounded-2xl border border-slate-200 hover:border-blue-300 bg-white transition-colors"
               >
                 <div className="flex items-center gap-3">
@@ -697,7 +731,10 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
 
               <Link
                 href="/app/complaints"
-                onClick={() => setShowServicesSheet(false)}
+                onClick={() => {
+                  setShowServicesSheet(false);
+                  startRouteFeedback("/app/complaints");
+                }}
                 className="flex items-center justify-between p-3.5 rounded-2xl border border-slate-200 hover:border-amber-300 bg-white transition-colors"
               >
                 <div className="flex items-center gap-3">

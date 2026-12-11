@@ -78,7 +78,7 @@ export default function LeavesPage() {
   const syncLeavesFromCloud = async () => {
     setIsSyncing(true);
     try {
-      const data = await pullStoreFromCloud(true);
+      const data = await pullStoreFromCloud(true, true);
       if (data && Array.isArray(data.leaves)) {
         setLeaves(data.leaves);
       } else {

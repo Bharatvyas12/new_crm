@@ -312,7 +312,7 @@ export default function ReportsPage() {
   const handleManualSync = async () => {
     setIsRefreshing(true);
     try {
-      await pullStoreFromCloud(true);
+      await pullStoreFromCloud(true, true);
       loadData();
     } finally {
       setIsRefreshing(false);

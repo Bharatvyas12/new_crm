@@ -3,13 +3,16 @@ import restoredOrdersData from "./restoredOrders.json";
 
 
 // SINGLE DEVICE SESSION LOCK ENGINE
-export const registerActiveSessionInStore = (data: {
-  employeeCode: string;
-  employeeName: string;
-  deviceName?: string;
-  deviceId?: string;
-  sessionId?: string;
-}): ActiveSessionItem => {
+export const registerActiveSessionInStore = (
+  data: {
+    employeeCode: string;
+    employeeName: string;
+    deviceName?: string;
+    deviceId?: string;
+    sessionId?: string;
+  },
+  options?: { skipCloudPush?: boolean }
+): ActiveSessionItem => {
   const store = getCRMStore();
   if (!store.activeSessions) store.activeSessions = {};
 
@@ -33,7 +36,7 @@ export const registerActiveSessionInStore = (data: {
     store.activeSessions[data.employeeCode] = sessionItem;
   }
 
-  saveCRMStore(store);
+  saveCRMStore(store, { skipCloudPush: options?.skipCloudPush });
   return sessionItem;
 };
 
@@ -1072,7 +1075,7 @@ export const getCRMStore = (): CRMStoreData => {
 
 export const saveCRMStore = (
   data: CRMStoreData,
-  options?: { deletedTaskIds?: string[]; deletedOrderIds?: string[] }
+  options?: { deletedTaskIds?: string[]; deletedOrderIds?: string[]; skipCloudPush?: boolean }
 ) => {
   if (typeof window === "undefined") return;
   try {
@@ -1107,12 +1110,14 @@ export const saveCRMStore = (
     }
 
     // Push asynchronously to the cloud backend for cross-device sync
-    import("./syncEngine").then((mod) => {
-      mod.pushStoreToCloud(data, {
-        deletedTaskIds: options?.deletedTaskIds,
-        deletedOrderIds: allDeleted,
+    if (!options?.skipCloudPush) {
+      import("./syncEngine").then((mod) => {
+        mod.pushStoreToCloud(data, {
+          deletedTaskIds: options?.deletedTaskIds,
+          deletedOrderIds: allDeleted,
+        });
       });
-    });
+    }
   } catch (err) {
     console.error("Failed to save store:", err);
   }
