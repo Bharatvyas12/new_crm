@@ -25,6 +25,7 @@ import {
   getCRMStore,
   subscribeToCRMStore,
   isTaskAssignedToEmployee,
+  isOrderAssignedToEmployee,
   isShiftForToday,
 } from "@/lib/store";
 import {
@@ -43,11 +44,26 @@ import {
 } from "@/lib/phoneNotifications";
 
 const employeeNav = [
-  { href: "/app", labelKey: "dashboard", defaultLabel: "Home", icon: Home },
-  { href: "/app/attendance", labelKey: "attendance", defaultLabel: "Attendance", icon: Clock },
+  { href: "/app", labelKey: "dashboard", defaultLabel: "Home", icon: Home, badgeKey: "home" },
+  { href: "/app/attendance", labelKey: "attendance", defaultLabel: "Attendance", icon: Clock, badgeKey: "attendance" },
   { href: "/app/tasks", labelKey: "tasks", defaultLabel: "Tasks", icon: CheckSquare, badgeKey: "tasks" },
   { href: "/app/orders", labelKey: "orders", defaultLabel: "Orders", icon: Package, badgeKey: "orders" },
 ];
+
+const EMP_SEEN_KEYS = {
+  home: "wcrm_emp_seen_home",
+  attendance: "wcrm_emp_seen_attendance",
+  leaves: "wcrm_emp_seen_leaves",
+  complaints: "wcrm_emp_seen_complaints",
+  payroll: "wcrm_emp_seen_payroll",
+};
+
+function parseEmpTimestamp(raw?: string | number): number {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (!raw) return 0;
+  const parsed = new Date(String(raw).replace(/\s+at\s+/i, ", ")).getTime();
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
 
 function parseTimeString(timeStr?: string): { hours: number; minutes: number } | null {
   if (!timeStr) return null;
@@ -68,8 +84,15 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
   const { t, lang } = useLanguage();
   const [sessionTerminated, setSessionTerminated] = useState(false);
 
+  const [hasHomeAlert, setHasHomeAlert] = useState(false);
+  const [hasAttendanceAlert, setHasAttendanceAlert] = useState(false);
   const [hasPendingTasks, setHasPendingTasks] = useState(false);
-  const [hasUnclaimedOrders, setHasUnclaimedOrders] = useState(false);
+  const [hasRevisionTask, setHasRevisionTask] = useState(false);
+  const [ordersBadgeCount, setOrdersBadgeCount] = useState(0);
+  const [hasLeavesAlert, setHasLeavesAlert] = useState(false);
+  const [hasComplaintsAlert, setHasComplaintsAlert] = useState(false);
+  const [hasPayrollAlert, setHasPayrollAlert] = useState(false);
+  const [liveToast, setLiveToast] = useState<{ title: string; body: string; url: string } | null>(null);
   const [showServicesSheet, setShowServicesSheet] = useState(false);
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
   const [syncOffline, setSyncOffline] = useState(false);
@@ -195,27 +218,81 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
     }
   }, [user]);
 
-  // Compute live badges and run independent 5-minute recurring reminder checks per category
+  // Mark seen timestamps when user visits Employee sections
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const nowStr = String(Date.now());
+    try {
+      if (pathname === "/app") localStorage.setItem(EMP_SEEN_KEYS.home, nowStr);
+      if (pathname.startsWith("/app/attendance")) localStorage.setItem(EMP_SEEN_KEYS.attendance, nowStr);
+      if (pathname.startsWith("/app/leaves")) localStorage.setItem(EMP_SEEN_KEYS.leaves, nowStr);
+      if (pathname.startsWith("/app/complaints")) localStorage.setItem(EMP_SEEN_KEYS.complaints, nowStr);
+      if (pathname.startsWith("/app/payroll")) localStorage.setItem(EMP_SEEN_KEYS.payroll, nowStr);
+    } catch {}
+  }, [pathname]);
+
+  // Listen for live foreground push alerts from syncEngine
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleToast = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ title?: string; body?: string; url?: string }>).detail;
+      if (detail?.title) {
+        setLiveToast({ title: detail.title, body: detail.body || "", url: detail.url || "/app" });
+        setTimeout(() => setLiveToast(null), 5000);
+      }
+    };
+    window.addEventListener("wcrm_live_toast", handleToast);
+    return () => window.removeEventListener("wcrm_live_toast", handleToast);
+  }, []);
+
+  // Compute live badges across all 5 tabs & Services drawer and run independent 5-min reminder checks
   useEffect(() => {
     if (!user) return;
 
-    const empCode = user.employee_id || user.id || "";
-    const empName = user.full_name || user.name || "";
+    const empCode = (user.employee_id || user.id || "").trim().toUpperCase();
+    const empName = (user.full_name || user.name || "").trim();
+
+    const getSeen = (key: string): number => {
+      try {
+        return parseInt(localStorage.getItem(key) || "0", 10) || 0;
+      } catch {
+        return 0;
+      }
+    };
+
+    const matchesMe = (code?: string, name?: string) => {
+      const c = (code || "").trim().toUpperCase();
+      const n = (name || "").trim().toLowerCase();
+      return Boolean((empCode && c === empCode) || (!empCode && empName && n === empName.toLowerCase()));
+    };
 
     const checkBadgesAndReminders = () => {
       const store = getCRMStore();
 
-      // 1. Canonical Task Badge Calculation (no substring .includes leaks)
+      // 1. Canonical Task Badge & Revision Detection
       const pendingTasks = (store.tasks || []).filter(
         (task) => task.status !== "Completed" && isTaskAssignedToEmployee(task, empCode, empName)
       );
       setHasPendingTasks(pendingTasks.length > 0);
+      setHasRevisionTask(
+        pendingTasks.some(
+          (t) =>
+            t.status === "In Progress" &&
+            (Boolean(t.evidenceNote?.includes("[REJECTED")) || Boolean(t.evidenceFile))
+        )
+      );
 
-      // 2. Order Badge Calculation (unclaimed broadcast orders in pool)
+      // 2. Order Badge Calculation (broadcasted pool orders + active claimed orders)
       const poolOrders = (store.orders || []).filter((o) => o.status === "Broadcasted" && !o.isDeleted);
-      setHasUnclaimedOrders(poolOrders.length > 0);
+      const myActiveOrders = (store.orders || []).filter(
+        (o) =>
+          !o.isDeleted &&
+          (o.status === "Claimed" || o.status === "Packing") &&
+          isOrderAssignedToEmployee(o, empCode, empName)
+      );
+      setOrdersBadgeCount(poolOrders.length + myActiveOrders.length);
 
-      // 3. Independent 5-minute reminder cooldowns so orders do not starve tasks
+      // 3. Independent 5-minute reminder cooldowns
       const nowTs = Date.now();
       const fiveMinutesMs = 5 * 60 * 1000;
       const canNotifyKey = (key: string) => {
@@ -238,7 +315,62 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
       const shiftStartMinute = shiftStartObj ? shiftStartObj.hours * 60 + shiftStartObj.minutes : 9 * 60;
       const shiftEndMinute = shiftEndObj ? shiftEndObj.hours * 60 + shiftEndObj.minutes : 19 * 60;
 
-      if (currentMinuteOfDay >= shiftStartMinute && currentMinuteOfDay < shiftEndMinute && !isCheckedIn && !isCompleted) {
+      const needsShiftCheckIn =
+        currentMinuteOfDay >= shiftStartMinute && currentMinuteOfDay < shiftEndMinute && !isCheckedIn && !isCompleted;
+
+      // 4. Section Red Dots (Home, Attendance, Leaves, Complaints, Payroll)
+      const seenHome = getSeen(EMP_SEEN_KEYS.home);
+      const seenAtt = getSeen(EMP_SEEN_KEYS.attendance);
+      const seenLeaves = getSeen(EMP_SEEN_KEYS.leaves);
+      const seenComp = getSeen(EMP_SEEN_KEYS.complaints);
+      const seenPay = getSeen(EMP_SEEN_KEYS.payroll);
+
+      const advDecisionUnseen = (store.advances || []).some(
+        (a) =>
+          matchesMe(a.code, a.employee) &&
+          (a.status === "Disbursed" || a.status === "Rejected") &&
+          parseEmpTimestamp(a.disbursedAt || a.requestedAt) > seenHome
+      );
+      setHasHomeAlert(advDecisionUnseen);
+
+      const corrDecisionUnseen = (store.corrections || []).some(
+        (c) =>
+          matchesMe(c.code, c.employee) &&
+          (c.status === "Approved" || c.status === "Rejected") &&
+          parseEmpTimestamp(c.submittedAt) > seenAtt
+      );
+      setHasAttendanceAlert(needsShiftCheckIn || corrDecisionUnseen);
+
+      const leaveDecisionUnseen = (store.leaves || []).some(
+        (l) =>
+          matchesMe(l.employeeCode, l.employeeName) &&
+          (l.status === "APPROVED" || l.status === "REJECTED") &&
+          parseEmpTimestamp(l.appliedAt) > seenLeaves
+      );
+      setHasLeavesAlert(leaveDecisionUnseen);
+
+      const compUpdateUnseen = (store.complaints || []).some((c) => {
+        if (!matchesMe(c.employeeCode, c.raisedBy)) return false;
+        const cmts = (c.comments || []).filter((x) => !x.isInternal);
+        const lastCmt = cmts[cmts.length - 1];
+        if (lastCmt && lastCmt.role === "ADMIN" && parseEmpTimestamp(lastCmt.time) > seenComp) return true;
+        return c.status === "RESOLVED" && parseEmpTimestamp(c.createdAt) > seenComp;
+      });
+      setHasComplaintsAlert(compUpdateUnseen);
+
+      const payrollUnseen =
+        (store.advances || []).some(
+          (a) =>
+            matchesMe(a.code, a.employee) &&
+            (a.status === "Disbursed" || a.status === "Rejected") &&
+            parseEmpTimestamp(a.disbursedAt || a.requestedAt) > seenPay
+        ) ||
+        (store.ledger || []).some(
+          (led) => matchesMe(led.employeeCode, led.employeeName) && parseEmpTimestamp(led.date) > seenPay
+        );
+      setHasPayrollAlert(payrollUnseen);
+
+      if (needsShiftCheckIn) {
         if (canNotifyKey("checkin")) {
           sendSystemPhoneNotification(
             "⏰ Attendance Check-In Reminder",
@@ -277,7 +409,7 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
       }
     };
 
-    checkBadgesAndReminders();
+    void Promise.resolve().then(checkBadgesAndReminders);
     const unsub = subscribeToCRMStore(checkBadgesAndReminders);
     const interval = setInterval(checkBadgesAndReminders, 30000);
 
@@ -285,7 +417,7 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
       unsub();
       clearInterval(interval);
     };
-  }, [user]);
+  }, [user, pathname]);
 
   const handleManualSync = async () => {
     setIsManualSyncing(true);
@@ -311,47 +443,61 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
     pathname.startsWith("/app/complaints") ||
     pathname.startsWith("/app/payroll");
 
+  const servicesAlert = hasLeavesAlert || hasComplaintsAlert || hasPayrollAlert;
+
   return (
     <div className="min-h-screen bg-[#f8fafc] text-slate-900 flex flex-col font-sans relative overflow-x-hidden">
-      {/* Sticky App Header across ALL Employee pages with 40px+ touch targets */}
+      {liveToast && (
+        <Link
+          href={liveToast.url}
+          onClick={() => setLiveToast(null)}
+          className="fixed top-16 inset-x-3 max-w-md mx-auto z-50 bg-slate-900 text-white px-4 py-3 rounded-2xl shadow-2xl border border-slate-700 flex items-start gap-2.5 animate-in fade-in slide-in-from-top-3"
+        >
+          <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse mt-1 shrink-0" />
+          <div className="min-w-0">
+            <div className="text-xs font-bold truncate">{liveToast.title}</div>
+            {liveToast.body && <div className="text-[11px] text-slate-300 truncate">{liveToast.body}</div>}
+          </div>
+        </Link>
+      )}
+
+      {/* Slim Sticky App Header matching Ref 1 (56px, crisp brand + sync status + compact Bell & EN/HI) */}
       <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80">
         <div className="max-w-lg mx-auto px-3.5 sm:px-5 h-14 flex items-center justify-between gap-2">
           <Link href="/app" className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-700 text-white font-extrabold flex items-center justify-center text-sm shrink-0 shadow-2xs">
+            <div className="w-9 h-9 rounded-xl bg-blue-600 text-white font-extrabold flex items-center justify-center text-sm shrink-0 shadow-xs overflow-hidden">
               {(user.full_name || user.name || "S").charAt(0).toUpperCase()}
             </div>
             <div className="min-w-0">
-              <div className="text-xs font-bold text-slate-900 truncate">
-                {user.full_name || user.name || "Staff"}
+              <div className="text-xs font-extrabold text-slate-900 truncate leading-tight">
+                Mahesh Enterprises
               </div>
-              <div className="flex items-center gap-1.5">
-                <span className="text-[10px] font-mono font-bold text-slate-500">
-                  {user.employee_id || "STAFF"}
-                </span>
-                {syncOffline ? (
-                  <span className="inline-flex items-center gap-0.5 text-[9px] font-bold text-amber-800 bg-amber-100 border border-amber-300 px-1.5 py-0.2 rounded-full">
-                    <WifiOff size={9} />
-                    {lang === "hi" ? "ऑफलाइन" : "Sync Pending"}
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 text-[9px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded-full">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                    {lang === "hi" ? "लाइव" : "Synced"}
-                  </span>
-                )}
+              <div className="flex items-center gap-1.5 text-[10px] text-slate-500 truncate">
+                <span className="truncate font-semibold">{user.full_name || user.name || "Staff"}</span>
+                <span>•</span>
+                <span className="font-mono font-bold text-slate-600">{user.employee_id || "STAFF"}</span>
               </div>
             </div>
           </Link>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={handleManualSync}
               aria-label={lang === "hi" ? "क्लाउड सिंक करें" : "Sync with cloud"}
-              className="w-10 h-10 rounded-xl bg-blue-50 hover:bg-blue-100 border border-blue-200 text-[#1a73e8] flex items-center justify-center transition-all cursor-pointer"
-              title={lang === "hi" ? "सिंक करें" : "Sync Now"}
+              className={cn(
+                "w-9 h-9 rounded-xl border flex items-center justify-center transition-all cursor-pointer",
+                syncOffline
+                  ? "bg-amber-50 border-amber-300 text-amber-700"
+                  : "bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-700"
+              )}
+              title={syncOffline ? (lang === "hi" ? "सिंक बाकी" : "Sync Pending") : (lang === "hi" ? "लाइव सिंक" : "Synced")}
             >
-              <RefreshCw size={16} className={isManualSyncing ? "animate-spin" : ""} />
+              {syncOffline ? (
+                <WifiOff size={15} />
+              ) : (
+                <RefreshCw size={15} className={isManualSyncing ? "animate-spin" : ""} />
+              )}
             </button>
             <NotificationCenter isEmployee={true} />
             <LanguageSwitcher />
@@ -360,7 +506,7 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
       </header>
 
       {/* Main Page Area with comfortable bottom padding so all cards scroll above nav */}
-      <main className="flex-1 max-w-lg w-full mx-auto p-4 sm:p-5 pb-28">
+      <main className="flex-1 max-w-lg w-full mx-auto p-3.5 sm:p-5 pb-28">
         {children}
         <div className="pt-8 pb-4 text-center space-y-1">
           <p className="text-xs text-slate-400">© 2026 Mahesh Enterprises</p>
@@ -370,15 +516,18 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
         </div>
       </main>
 
-      {/* Persistent 5-Tab Bottom Navigation Bar */}
+      {/* Persistent 5-Tab Bottom Navigation Bar (All sections support red dots) */}
       <nav className="fixed bottom-0 inset-x-0 bg-white/95 backdrop-blur-md border-t border-slate-200 z-40 max-w-lg mx-auto shadow-lg">
         <div className="flex items-center justify-around h-16 px-1">
           {employeeNav.map((item) => {
             const isActive = pathname === item.href;
             const Icon = item.icon;
-            const hasBadge =
-              (item.badgeKey === "tasks" && hasPendingTasks) ||
-              (item.badgeKey === "orders" && hasUnclaimedOrders);
+            const badgeCount = item.badgeKey === "orders" ? ordersBadgeCount : 0;
+            const hasDot =
+              (item.badgeKey === "home" && hasHomeAlert) ||
+              (item.badgeKey === "attendance" && hasAttendanceAlert) ||
+              (item.badgeKey === "tasks" && (hasPendingTasks || hasRevisionTask)) ||
+              (item.badgeKey === "orders" && ordersBadgeCount > 0);
 
             return (
               <Link
@@ -389,11 +538,23 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
                   isActive ? "text-[#1a73e8] font-bold" : "text-slate-500 hover:text-slate-900"
                 )}
               >
+                {isActive && (
+                  <span className="absolute top-0 inset-x-4 h-0.5 bg-[#1a73e8] rounded-b-full" />
+                )}
                 <div className="relative">
-                  <Icon size={21} className={cn("mb-0.5", isActive && "stroke-[2.5px]")} />
-                  {hasBadge && (
-                    <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-red-500 border-2 border-white rounded-full animate-pulse shadow-xs" />
-                  )}
+                  <Icon size={20} className={cn("mb-0.5", isActive && "stroke-[2.5px]")} />
+                  {badgeCount > 0 ? (
+                    <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 bg-red-600 text-white border border-white rounded-full text-[9px] font-extrabold flex items-center justify-center shadow-xs font-mono">
+                      {badgeCount > 9 ? "9+" : badgeCount}
+                    </span>
+                  ) : hasDot ? (
+                    <span
+                      className={cn(
+                        "absolute -top-1 -right-1 w-2.5 h-2.5 border-2 border-white rounded-full animate-pulse shadow-xs",
+                        item.badgeKey === "tasks" && hasRevisionTask ? "bg-rose-600" : "bg-red-500"
+                      )}
+                    />
+                  ) : null}
                 </div>
                 <span className="text-[11px] leading-tight font-medium">{t(item.labelKey, item.defaultLabel)}</span>
               </Link>
@@ -405,13 +566,21 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
             onClick={() => setShowServicesSheet(true)}
             aria-label={lang === "hi" ? "अन्य सेवाएं" : "More Services"}
             className={cn(
-              "flex flex-col items-center justify-center flex-1 py-1.5 min-h-[44px] transition-colors text-center cursor-pointer",
+              "flex flex-col items-center justify-center flex-1 py-1.5 min-h-[44px] transition-colors text-center cursor-pointer relative",
               isServicesRoute || showServicesSheet
                 ? "text-[#1a73e8] font-bold"
                 : "text-slate-500 hover:text-slate-900"
             )}
           >
-            <LayoutGrid size={21} className={cn("mb-0.5", isServicesRoute && "stroke-[2.5px]")} />
+            {isServicesRoute && (
+              <span className="absolute top-0 inset-x-4 h-0.5 bg-[#1a73e8] rounded-b-full" />
+            )}
+            <div className="relative">
+              <LayoutGrid size={20} className={cn("mb-0.5", isServicesRoute && "stroke-[2.5px]")} />
+              {servicesAlert && (
+                <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-red-500 border-2 border-white rounded-full animate-pulse shadow-xs" />
+              )}
+            </div>
             <span className="text-[11px] leading-tight font-medium">
               {lang === "hi" ? "सेवाएं" : "Services"}
             </span>
@@ -431,7 +600,7 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
           >
             <div className="flex items-center justify-between pb-2 border-b border-slate-100">
               <h3 className="text-base font-bold text-slate-900">
-                {lang === "hi" ? "कर्मचारी सेवाएं" : "Staff Services & Account"}
+                {lang === "hi" ? "कर्मचारी सेवाएं" : "Staff Services & HR"}
               </h3>
               <button
                 type="button"
@@ -450,12 +619,18 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
                 className="flex items-center justify-between p-3.5 rounded-2xl border border-slate-200 hover:border-indigo-300 bg-indigo-50/40 transition-colors"
               >
                 <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center">
+                  <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center relative">
                     <Wallet size={18} />
+                    {hasPayrollAlert && (
+                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-red-500 border-2 border-white animate-pulse" />
+                    )}
                   </div>
                   <div>
-                    <div className="text-sm font-bold text-slate-900">
-                      {lang === "hi" ? "मेरा वेतन, अग्रिम व पेस्लिप" : "My Salary, Advances & Payslips"}
+                    <div className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                      <span>{lang === "hi" ? "मेरा वेतन, अग्रिम व पेस्लिप" : "My Salary, Advances & Payslips"}</span>
+                      {hasPayrollAlert && (
+                        <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-red-100 text-red-700">NEW</span>
+                      )}
                     </div>
                     <div className="text-xs text-slate-500">
                       {lang === "hi" ? "अग्रिम आवेदन, खाता और मासिक पेस्लिप देखें" : "View advance requests, ledger & monthly payslip"}
@@ -471,12 +646,18 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
                 className="flex items-center justify-between p-3.5 rounded-2xl border border-slate-200 hover:border-blue-300 bg-white transition-colors"
               >
                 <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+                  <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center relative">
                     <Calendar size={18} />
+                    {hasLeavesAlert && (
+                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-red-500 border-2 border-white animate-pulse" />
+                    )}
                   </div>
                   <div>
-                    <div className="text-sm font-bold text-slate-900">
-                      {lang === "hi" ? "छुट्टी आवेदन व बैलेंस" : "Leave Applications & Balance"}
+                    <div className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                      <span>{lang === "hi" ? "छुट्टी आवेदन व बैलेंस" : "Leave Applications & Balance"}</span>
+                      {hasLeavesAlert && (
+                        <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-red-100 text-red-700">UPDATE</span>
+                      )}
                     </div>
                     <div className="text-xs text-slate-500">
                       {lang === "hi" ? "अवकाश के लिए आवेदन या रद्द करें" : "Apply, view balances or cancel pending leave"}
@@ -492,12 +673,18 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
                 className="flex items-center justify-between p-3.5 rounded-2xl border border-slate-200 hover:border-amber-300 bg-white transition-colors"
               >
                 <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
+                  <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center relative">
                     <AlertTriangle size={18} />
+                    {hasComplaintsAlert && (
+                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-red-500 border-2 border-white animate-pulse" />
+                    )}
                   </div>
                   <div>
-                    <div className="text-sm font-bold text-slate-900">
-                      {lang === "hi" ? "सहायता व शिकायतें" : "Helpdesk & Grievances"}
+                    <div className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                      <span>{lang === "hi" ? "सहायता व शिकायतें" : "Helpdesk & Grievances"}</span>
+                      {hasComplaintsAlert && (
+                        <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-red-100 text-red-700">REPLY</span>
+                      )}
                     </div>
                     <div className="text-xs text-slate-500">
                       {lang === "hi" ? "अपने टिकट देखें और प्रबंधन से बात करें" : "Track your private tickets & reply to updates"}

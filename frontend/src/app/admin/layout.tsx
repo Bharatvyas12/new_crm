@@ -35,8 +35,82 @@ import { useAuth } from "@/lib/hooks/use-auth";
 import { useLanguage } from "@/lib/i18n";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { NotificationCenter } from "@/components/NotificationCenter";
-import { getCRMStore } from "@/lib/store";
+import { getCRMStore, subscribeToCRMStore, getInactiveStaffList, CRMStoreData } from "@/lib/store";
 import { initCloudSync, pullStoreFromCloud, syncLogin, getSyncToken } from "@/lib/syncEngine";
+import { ensureWebPushSubscribed, unlockAudio } from "@/lib/phoneNotifications";
+
+type NavBadgeInfo = { count?: number; dot: boolean };
+const ADMIN_SEEN_KEY = "wcrm_admin_seen_routes";
+
+function readAdminSeenRoutes(): Record<string, number> {
+  if (typeof window === "undefined") return {};
+  try {
+    return JSON.parse(localStorage.getItem(ADMIN_SEEN_KEY) || "{}") || {};
+  } catch {
+    return {};
+  }
+}
+
+function parseEntryTimestamp(raw?: string | number): number {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (!raw) return 0;
+  const parsed = new Date(String(raw).replace(/\s+at\s+/i, ", ")).getTime();
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function computeAdminNavBadges(store: CRMStoreData, seen: Record<string, number>): Record<string, NavBadgeInfo> {
+  const correctionsPending = (store.corrections || []).filter((c) => c.status === "Pending").length;
+  const reviewPending = (store.tasks || []).filter((t) => t.status === "Submitted").length;
+  const leavesPending = (store.leaves || []).filter((l) => l.status === "PENDING").length;
+  const advancesPending = (store.advances || []).filter((a) => a.status === "Pending Approval").length;
+  const openComplaints = (store.complaints || []).filter((c) => c.status === "OPEN").length;
+  const latestStaffReplyTs = (store.complaints || []).reduce((max, c) => {
+    const cmts = c.comments || [];
+    const last = cmts[cmts.length - 1];
+    if (last && String(last.role || "").toUpperCase() !== "ADMIN") {
+      return Math.max(max, parseEntryTimestamp(last.time));
+    }
+    return max;
+  }, 0);
+
+  const poolOrders = (store.orders || []).filter((o) => o.status === "Broadcasted" && !o.isDeleted).length;
+  const latestOrderTs = (store.orders || []).reduce(
+    (max, o) => Math.max(max, Number(o._updatedTimestamp || o._createdTimestamp || 0)),
+    0
+  );
+
+  const inactiveCount = getInactiveStaffList(store).length;
+  const latestShiftTs = Object.values(store.activeShifts || {}).reduce(
+    (max, s) => Math.max(max, Number(s?.lastActivityTimestamp || s?.checkOutTimestamp || s?.checkInTimestamp || 0)),
+    0
+  );
+  const latestAuditTs = parseEntryTimestamp(store.auditLogs?.[0]?.timestamp);
+
+  const criticalSum =
+    correctionsPending + reviewPending + leavesPending + advancesPending + openComplaints + poolOrders + inactiveCount;
+
+  return {
+    "/admin": { dot: criticalSum > 0 },
+    "/admin/attendance": {
+      count: inactiveCount > 0 ? inactiveCount : undefined,
+      dot: inactiveCount > 0 || latestShiftTs > (seen["/admin/attendance"] || 0),
+    },
+    "/admin/attendance/corrections": { count: correctionsPending || undefined, dot: correctionsPending > 0 },
+    "/admin/tasks": { dot: reviewPending > 0 },
+    "/admin/tasks/review": { count: reviewPending || undefined, dot: reviewPending > 0 },
+    "/admin/orders": {
+      count: poolOrders || undefined,
+      dot: poolOrders > 0 || latestOrderTs > (seen["/admin/orders"] || 0),
+    },
+    "/admin/leaves": { count: leavesPending || undefined, dot: leavesPending > 0 },
+    "/admin/ledger/advances": { count: advancesPending || undefined, dot: advancesPending > 0 },
+    "/admin/complaints": {
+      count: openComplaints || undefined,
+      dot: openComplaints > 0 || latestStaffReplyTs > (seen["/admin/complaints"] || 0),
+    },
+    "/admin/audit": { dot: latestAuditTs > (seen["/admin/audit"] || 0) },
+  };
+}
 
 interface NavGroup {
   groupKey: string;
@@ -131,6 +205,8 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
   const [authError, setAuthError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isAdminUnlocked, setIsAdminUnlocked] = useState<boolean>(false);
+  const [navBadges, setNavBadges] = useState<Record<string, NavBadgeInfo>>({});
+  const [liveToast, setLiveToast] = useState<{ title: string; body: string; url: string } | null>(null);
 
   React.useEffect(() => {
     if (typeof window !== "undefined") {
@@ -144,15 +220,56 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         initCloudSync();
         if (unlocked) {
           void pullStoreFromCloud(true);
+          void ensureWebPushSubscribed("ADMIN");
         }
       });
     }
   }, []);
 
+  React.useEffect(() => {
+    if (typeof window === "undefined" || !isAdminUnlocked || user?.role !== "ADMIN") return;
+    void ensureWebPushSubscribed("ADMIN");
+  }, [isAdminUnlocked, user?.role]);
+
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const seen = readAdminSeenRoutes();
+    const matched = navGroups.flatMap((g) => g.items).find(
+      (it) => pathname === it.href || (it.href !== "/admin" && pathname.startsWith(it.href))
+    );
+    if (matched) {
+      seen[matched.href] = Date.now();
+      try {
+        localStorage.setItem(ADMIN_SEEN_KEY, JSON.stringify(seen));
+      } catch {}
+    }
+
+    const refreshBadges = () => {
+      setNavBadges(computeAdminNavBadges(getCRMStore(), readAdminSeenRoutes()));
+    };
+    void Promise.resolve().then(refreshBadges);
+    const unsub = subscribeToCRMStore(refreshBadges);
+
+    const handleLiveToast = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ title?: string; body?: string; url?: string }>).detail;
+      if (detail?.title) {
+        setLiveToast({ title: detail.title, body: detail.body || "", url: detail.url || "/admin" });
+        setTimeout(() => setLiveToast(null), 5000);
+      }
+    };
+    window.addEventListener("wcrm_live_toast", handleLiveToast);
+
+    return () => {
+      unsub();
+      window.removeEventListener("wcrm_live_toast", handleLiveToast);
+    };
+  }, [pathname]);
+
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSubmitting(true);
     setAuthError(null);
+    unlockAudio();
 
     const emailTrim = adminEmail.trim().toLowerCase();
     const passTrim = adminPassword.trim();
@@ -167,6 +284,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       if (syncRes.ok && syncRes.role === "ADMIN" && syncRes.user) {
         sessionStorage.setItem("wcrm_admin_unlocked", "true");
         setIsAdminUnlocked(true);
+        void ensureWebPushSubscribed("ADMIN");
         void pullStoreFromCloud(true);
         login(syncRes.user);
         setIsSubmitting(false);
@@ -399,6 +517,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
                     pathname === item.href ||
                     (item.href !== "/admin" && pathname.startsWith(item.href));
                   const Icon = item.icon;
+                  const liveBadge = navBadges[item.href];
 
                   return (
                     <Link
@@ -424,10 +543,15 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
                         />
                         <span>{t(item.labelKey, item.defaultLabel)}</span>
                       </div>
-                      {item.badge && (
-                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-blue-100 text-[#1a73e8]">
-                          {item.badge}
-                        </span>
+                      {(liveBadge?.count || liveBadge?.dot) && (
+                        <div className="flex items-center gap-1.5">
+                          <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse shrink-0" />
+                          {liveBadge.count ? (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200 font-mono">
+                              {liveBadge.count}
+                            </span>
+                          ) : null}
+                        </div>
                       )}
                     </Link>
                   );
@@ -465,14 +589,32 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0">
+        {liveToast && (
+          <Link
+            href={liveToast.url}
+            onClick={() => setLiveToast(null)}
+            className="fixed top-20 right-4 z-50 max-w-sm bg-slate-900 text-white px-4 py-3 rounded-2xl shadow-2xl border border-slate-700 flex items-start gap-2.5 animate-in fade-in slide-in-from-top-3"
+          >
+            <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse mt-1 shrink-0" />
+            <div className="min-w-0">
+              <div className="text-xs font-bold truncate">{liveToast.title}</div>
+              {liveToast.body && <div className="text-[11px] text-slate-300 truncate">{liveToast.body}</div>}
+            </div>
+          </Link>
+        )}
+
         {/* Top Header Bar */}
         <header className="h-16 bg-white border-b border-slate-200 flex items-center justify-between px-4 sm:px-8 sticky top-0 z-30">
           <div className="flex items-center gap-3">
             <button
               onClick={() => setMobileOpen(true)}
-              className="p-2 rounded-xl text-slate-600 hover:bg-slate-100 lg:hidden cursor-pointer"
+              className="relative p-2 rounded-xl text-slate-600 hover:bg-slate-100 lg:hidden cursor-pointer"
+              aria-label="Open admin menu"
             >
               <Menu size={20} />
+              {Object.values(navBadges).some((b) => b.dot || (b.count || 0) > 0) && (
+                <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 rounded-full bg-red-500 border-2 border-white animate-pulse" />
+              )}
             </button>
             <div className="flex items-center gap-2 text-xs text-slate-500 font-medium">
               <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>

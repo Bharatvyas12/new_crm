@@ -340,6 +340,7 @@ export interface TaskItem {
   created: string;
   evidenceNote?: string;
   evidenceFile?: string;
+  evidenceFiles?: string[];
 }
 
 export interface ActiveSessionItem {
@@ -1888,14 +1889,24 @@ export const createTaskInStore = (data: {
 export const submitTaskEvidenceInStore = (
   taskId: string,
   evidenceNote: string,
-  evidenceFile?: string
+  evidenceFiles?: string | string[]
 ) => {
   const store = getCRMStore();
   const task = store.tasks.find((t) => t.id === taskId);
   if (task) {
+    const filesArray = (
+      Array.isArray(evidenceFiles)
+        ? evidenceFiles
+        : evidenceFiles
+        ? [evidenceFiles]
+        : []
+    )
+      .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+      .slice(0, 5);
     task.status = "Submitted";
     task.evidenceNote = evidenceNote;
-    task.evidenceFile = evidenceFile;
+    task.evidenceFiles = filesArray.length > 0 ? filesArray : undefined;
+    task.evidenceFile = filesArray[0];
     _touchShiftActivityOnStore(store, task.assigneeCode || task.assignee || "", `Submitted Task: ${task.title}`);
     saveCRMStore(store);
     return true;

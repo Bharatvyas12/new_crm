@@ -24,6 +24,9 @@ import {
   AlertTriangle,
   AlertCircle,
   Calendar,
+  Package,
+  Wallet,
+  Headphones,
 } from "lucide-react";
 import { useAuth } from "@/lib/hooks/use-auth";
 import { useLanguage } from "@/lib/i18n";
@@ -513,12 +516,12 @@ export default function EmployeeHomePage() {
       {/* Compact Greeting Bar (Profile shortcut with dynamic department) */}
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="text-2xl font-extrabold text-slate-900 tracking-tight truncate">
+          <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight truncate">
             {lang === "hi" ? `नमस्ते, ${firstName}` : `Hello, ${firstName}`}
           </h1>
           <p className="text-xs text-slate-500 font-medium truncate">
             {currentEmployeeProfile?.designation || currentEmployeeProfile?.department || "Operations"} •{" "}
-            {lang === "hi" ? "आज की लाइव शिफ्ट" : "Live Shift & Tasks"}
+            {lang === "hi" ? "आज की लाइव शिफ्ट" : "Live Shift & Operations"}
           </p>
         </div>
 
@@ -533,90 +536,101 @@ export default function EmployeeHomePage() {
         </button>
       </div>
 
-      {/* HERO SHIFT & 1-TAP CHECK-IN CARD (Above the fold on 360px screens) */}
-      <div className="bg-white border border-slate-200/80 rounded-3xl p-5 sm:p-6 shadow-xs space-y-4">
-        <div className="flex items-start justify-between">
-          <div>
-            <h3 className="text-lg font-bold text-slate-900 leading-none">
-              {lang === "hi" ? "आज की हाज़िरी" : "Today's Shift"}
-            </h3>
-            <p className="text-xs text-slate-500 mt-1 tabular-nums">
-              {shiftState === "NOT_STARTED"
-                ? (lang === "hi" ? "अभी चेक-इन नहीं हुआ" : "Not checked in yet")
+      {/* Slim Notification Status Pill right above Hero (Ref 1) */}
+      <PhoneNotificationBanner userCode={employeeCode} isEmployee={true} />
+
+      {/* DARK-SLATE HERO SHIFT CARD (Ref 1 Daylight Operational Focal Point) */}
+      <div className="bg-gradient-to-br from-[#0f172a] via-[#131f38] to-[#1e293b] text-white rounded-3xl p-5 shadow-xl border border-slate-800 space-y-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                shiftState === "ACTIVE"
+                  ? "bg-emerald-400 animate-pulse"
+                  : shiftState === "ON_BREAK"
+                  ? "bg-amber-400 animate-pulse"
+                  : shiftState === "COMPLETED"
+                  ? "bg-blue-400"
+                  : "bg-slate-400"
+              }`}
+            />
+            <span className="text-xs font-bold text-slate-200 truncate">
+              {lang === "hi" ? "आज की शिफ्ट" : "Today's Shift"} •{" "}
+              {shiftState === "COMPLETED"
+                ? lang === "hi"
+                  ? "पूर्ण"
+                  : "Completed"
+                : shiftState === "ACTIVE"
+                ? lang === "hi"
+                  ? "सक्रिय"
+                  : "Active"
                 : shiftState === "ON_BREAK"
-                ? (lang === "hi" ? `ब्रेक पर — ${formatHoursMinutes(secondsElapsed)}` : `On Break — ${formatHoursMinutes(secondsElapsed)}`)
-                : shiftState === "COMPLETED"
-                ? (lang === "hi" ? `शिफ्ट समाप्त — ${formatHoursMinutes(secondsElapsed)}` : `Shift Completed — ${formatHoursMinutes(secondsElapsed)}`)
-                : (lang === "hi" ? `शिफ्ट जारी है — ${formatHoursMinutes(secondsElapsed)}` : `Shift In Progress — ${formatHoursMinutes(secondsElapsed)}`)}
-            </p>
+                ? lang === "hi"
+                  ? "ब्रेक पर"
+                  : "On Break"
+                : lang === "hi"
+                ? "लंबित"
+                : "Not Started"}
+            </span>
           </div>
 
           <span
-            className={`text-xs px-3 py-1 rounded-full font-bold tracking-tight ${
-              shiftState === "COMPLETED"
-                ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                : shiftState === "ACTIVE"
-                ? "bg-blue-50 text-blue-700 border border-blue-200"
+            className={`text-[10px] font-bold px-2.5 py-1 rounded-full shrink-0 ${
+              shiftState === "ACTIVE" || shiftState === "COMPLETED"
+                ? "bg-emerald-600/90 text-white"
                 : shiftState === "ON_BREAK"
-                ? "bg-amber-50 text-amber-700 border border-amber-200"
-                : "bg-red-50 text-red-700 border border-red-200"
+                ? "bg-amber-500/90 text-white"
+                : "bg-slate-700/80 text-slate-200"
             }`}
           >
-            {shiftState === "COMPLETED"
-              ? (lang === "hi" ? "पूरा दिन" : "Completed")
-              : shiftState === "ACTIVE"
-              ? (lang === "hi" ? "सक्रिय शिफ्ट" : "Active Shift")
-              : shiftState === "ON_BREAK"
-              ? (lang === "hi" ? "ब्रेक पर" : "On Break")
-              : (lang === "hi" ? "लंबित" : "Not Started")}
+            {shiftState === "ACTIVE" || shiftState === "COMPLETED"
+              ? distanceMeters !== null
+                ? `${lang === "hi" ? "GPS सत्यापित" : "GPS Verified"} (${distanceMeters}m)`
+                : lang === "hi"
+                ? "ड्यूटी सत्यापित"
+                : "Shift Verified"
+              : `${shiftStart} - ${shiftEnd}`}
           </span>
         </div>
 
-        {/* Timestamps */}
-        <div className="grid grid-cols-2 gap-4 pt-1">
-          <div>
-            <span className="text-[11px] text-slate-400 font-medium block">
-              {lang === "hi" ? "प्रथम चेक-इन" : "First check-in"}
-            </span>
-            <span className="text-base font-bold text-slate-900 font-mono tabular-nums mt-0.5 block">
-              {checkInTime}
-            </span>
-          </div>
-          <div>
-            <span className="text-[11px] text-slate-400 font-medium block">
-              {lang === "hi" ? "अंतिम चेक-आउट" : "Last check-out"}
-            </span>
-            <span className="text-base font-bold text-slate-900 font-mono tabular-nums mt-0.5 block">
-              {checkOutTime}
-            </span>
-          </div>
+        {/* High-Contrast Oversized Monospace Timer (Ref 1) */}
+        <div className="flex items-baseline gap-2 pt-0.5">
+          <span className="text-3xl sm:text-4xl font-extrabold font-mono tabular-nums tracking-tight text-white">
+            {String(Math.floor(secondsElapsed / 3600)).padStart(2, "0")}h{" "}
+            {String(Math.floor((secondsElapsed % 3600) / 60)).padStart(2, "0")}m
+          </span>
+          <span className="text-xs font-medium text-slate-400 tabular-nums">
+            / {requiredDailyHours}h {lang === "hi" ? "लक्ष्य" : "target"}
+          </span>
         </div>
 
         {/* Progress Bar */}
-        <div className="space-y-1.5 pt-1">
-          <div className="flex justify-between items-center text-xs">
-            <span className="text-slate-500 font-medium">{lang === "hi" ? "आज का कार्य" : "Today's Progress"}</span>
-            <span className="text-slate-400 text-[11px] tabular-nums">
-              {lang === "hi" ? `${requiredDailyHours} घंटे लक्ष्य` : `${requiredDailyHours}h shift target`}
-            </span>
-          </div>
-          <div className="w-full bg-slate-100 rounded-full h-7 overflow-hidden p-0.5 flex items-center relative">
-            <div
-              className="bg-[#1a73e8] h-full rounded-full transition-all duration-500 flex items-center justify-start pl-3 text-white text-xs font-semibold tabular-nums"
-              style={{ width: `${shiftProgressPercent}%` }}
-            >
-              <span className="whitespace-nowrap">{formatHoursMinutes(secondsElapsed)}</span>
-            </div>
-          </div>
+        <div className="w-full bg-slate-700/80 rounded-full h-2.5 overflow-hidden">
+          <div
+            className="bg-blue-500 h-full rounded-full transition-all duration-500"
+            style={{ width: `${shiftState === "NOT_STARTED" ? 0 : shiftProgressPercent}%` }}
+          />
         </div>
 
-        {/* Action Controls (44px+ touch targets; no COMPLETED reset bypass) */}
+        {/* Compact Check-In & Break Stats */}
+        <div className="flex items-center justify-between text-xs text-slate-300 font-mono tabular-nums pt-0.5">
+          <span>
+            {lang === "hi" ? "चेक-इन:" : "Check-In:"}{" "}
+            <strong className="text-white">{checkInTime}</strong>
+          </span>
+          <span>
+            {lang === "hi" ? "ब्रेक:" : "Break:"}{" "}
+            <strong className="text-white">{Math.floor(breakSeconds / 60)}m</strong> / 60m
+          </span>
+        </div>
+
+        {/* Tactile 44px+ Action Controls (No COMPLETED reset bypass) */}
         <div className="pt-1">
           {shiftState === "NOT_STARTED" && (
             <button
               type="button"
               onClick={handleOpenCheckIn}
-              className="w-full min-h-[48px] py-3.5 bg-[#1a73e8] hover:bg-blue-700 text-white rounded-2xl font-bold text-sm shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99]"
+              className="w-full min-h-[48px] py-3.5 bg-[#1a73e8] hover:bg-blue-600 text-white rounded-2xl font-bold text-sm shadow-lg shadow-blue-950/40 transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99]"
             >
               <Clock size={18} />
               <span>{lang === "hi" ? "चेक-इन करें (GPS / दुकान QR)" : "Check In Now (GPS / Shop QR)"}</span>
@@ -628,15 +642,15 @@ export default function EmployeeHomePage() {
               <button
                 type="button"
                 onClick={handleStartBreak}
-                className="min-h-[44px] py-3 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-2xl font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                className="min-h-[46px] py-3 bg-amber-600 hover:bg-amber-500 text-white rounded-2xl font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-sm"
               >
-                <Coffee size={16} className="text-amber-600" />
+                <Coffee size={16} />
                 <span>{lang === "hi" ? "ब्रेक शुरू करें" : "Start Break"}</span>
               </button>
               <button
                 type="button"
                 onClick={handleCheckOut}
-                className="min-h-[44px] py-3 bg-red-600 hover:bg-red-700 text-white rounded-2xl font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-xs"
+                className="min-h-[46px] py-3 bg-white hover:bg-slate-100 text-red-600 rounded-2xl font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-sm"
               >
                 <LogOut size={16} />
                 <span>{lang === "hi" ? "चेक-आउट करें" : "Check Out"}</span>
@@ -648,7 +662,7 @@ export default function EmployeeHomePage() {
             <button
               type="button"
               onClick={handleEndBreak}
-              className="w-full min-h-[48px] py-3.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl font-bold text-sm shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              className="w-full min-h-[48px] py-3.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-2xl font-bold text-sm shadow-sm transition-colors flex items-center justify-center gap-2 cursor-pointer"
             >
               <Coffee size={18} />
               <span>{lang === "hi" ? "ब्रेक समाप्त और काम शुरू" : "End Break & Resume Work"}</span>
@@ -656,178 +670,172 @@ export default function EmployeeHomePage() {
           )}
 
           {shiftState === "COMPLETED" && (
-            <div className="text-center py-3 text-xs font-bold text-emerald-700 bg-emerald-50 rounded-2xl border border-emerald-200 flex items-center justify-center gap-1.5 tabular-nums">
-              <CheckCircle2 size={16} />
+            <div className="text-center py-3 text-xs font-bold text-emerald-300 bg-emerald-950/60 rounded-2xl border border-emerald-700/50 flex items-center justify-center gap-1.5 tabular-nums">
+              <CheckCircle2 size={16} className="text-emerald-400" />
               <span>
                 {lang === "hi" ? "आज की शिफ्ट पूरी हुई" : "Day Shift Completed"} ({formatHoursMinutes(secondsElapsed)})
+                {checkOutTime !== "—" ? ` • Out ${checkOutTime}` : ""}
               </span>
             </div>
           )}
         </div>
       </div>
 
-      {/* Unified 2-Card Action Row (merges KPIs + live urgency alerts cleanly) */}
+      {/* 2-Card Action Grid matching Ref 1 (Order Pool & My Tasks) */}
       <div className="grid grid-cols-2 gap-3">
         <Link
-          href="/app/tasks"
-          className={`bg-white border rounded-3xl p-4 shadow-xs transition-all block group cursor-pointer ${
-            openTasksCount > 0 ? "border-amber-300 ring-1 ring-amber-200/60" : "border-slate-200/90 hover:border-blue-300"
-          }`}
-        >
-          <div className="flex items-center justify-between gap-1">
-            <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider truncate">
-              {lang === "hi" ? "खुले कार्य" : "Open Tasks"}
-            </span>
-            {openTasksCount > 0 && (
-              <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
-            )}
-          </div>
-          <div className="flex items-baseline justify-between mt-2">
-            <span className="text-3xl font-extrabold text-slate-900 font-mono tabular-nums">{openTasksCount}</span>
-            <span className="text-xs text-blue-600 font-bold group-hover:translate-x-0.5 transition-transform">
-              {lang === "hi" ? "देखें →" : "View →"}
-            </span>
-          </div>
-          <p className="text-[11px] text-slate-500 mt-1 truncate">
-            {openTasksCount > 0
-              ? (lang === "hi" ? "लंबित कार्य पूरा करें" : "Pending action")
-              : (lang === "hi" ? "आपको सौंपे गए कार्य" : "All caught up")}
-          </p>
-        </Link>
-
-        <Link
           href="/app/orders"
-          className={`bg-white border rounded-3xl p-4 shadow-xs transition-all block group cursor-pointer ${
-            availableOrdersCount > 0 ? "border-red-300 ring-1 ring-red-200/60" : "border-slate-200/90 hover:border-blue-300"
-          }`}
+          className="bg-white border border-slate-200/90 hover:border-blue-300 rounded-3xl p-4 shadow-xs transition-all flex flex-col justify-between group cursor-pointer"
         >
-          <div className="flex items-center justify-between gap-1">
-            <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider truncate">
-              {lang === "hi" ? "उपलब्ध ऑर्डर्स" : "Order Pool"}
+          <div className="flex items-center gap-2 text-slate-600">
+            <Package size={16} className="text-slate-700 shrink-0" />
+            <span className="text-xs font-bold text-slate-800 truncate">
+              {lang === "hi" ? "ऑर्डर पूल" : "Order Pool"}
             </span>
-            {availableOrdersCount > 0 && (
-              <span className="text-[10px] bg-red-100 text-red-700 font-bold px-1.5 py-0.5 rounded-full animate-pulse shrink-0">
-                {lang === "hi" ? "नया" : "Live"}
+          </div>
+          <div className="my-2">
+            <span className="text-3xl font-extrabold text-slate-900 font-mono tabular-nums block leading-none">
+              {availableOrdersCount}
+            </span>
+            {availableOrdersCount > 0 ? (
+              <span className="inline-block mt-2 text-[10px] bg-red-50 text-red-700 border border-red-200 font-bold px-2 py-0.5 rounded-full animate-pulse">
+                {lang === "hi" ? "क्लेम के लिए तैयार" : "Urgent Pool"}
+              </span>
+            ) : (
+              <span className="inline-block mt-2 text-[10px] bg-slate-100 text-slate-500 font-semibold px-2 py-0.5 rounded-full">
+                {lang === "hi" ? "कोई लंबित नहीं" : "All Claimed"}
               </span>
             )}
           </div>
-          <div className="flex items-baseline justify-between mt-2">
-            <span className="text-3xl font-extrabold text-slate-900 font-mono tabular-nums">{availableOrdersCount}</span>
-            <span className="text-xs text-blue-600 font-bold group-hover:translate-x-0.5 transition-transform">
-              {lang === "hi" ? "पूल →" : "Claim →"}
+          <span className="text-xs text-[#1a73e8] font-bold group-hover:translate-x-0.5 transition-transform">
+            {lang === "hi" ? "पूल खोलें →" : "Open Pool →"}
+          </span>
+        </Link>
+
+        <Link
+          href="/app/tasks"
+          className="bg-white border border-slate-200/90 hover:border-blue-300 rounded-3xl p-4 shadow-xs transition-all flex flex-col justify-between group cursor-pointer"
+        >
+          <div className="flex items-center gap-2 text-slate-600">
+            <CheckCircle2 size={16} className="text-slate-700 shrink-0" />
+            <span className="text-xs font-bold text-slate-800 truncate">
+              {lang === "hi" ? "मेरे कार्य" : "My Tasks"}
             </span>
           </div>
-          <p className="text-[11px] text-slate-500 mt-1 truncate">
-            {lang === "hi" ? "ऑर्डर क्लेम या नया जोड़ें" : "Claim or broadcast"}
-          </p>
+          <div className="my-2">
+            <span className="text-3xl font-extrabold text-slate-900 font-mono tabular-nums block leading-none">
+              {openTasksCount}
+            </span>
+            {openTasksCount > 0 ? (
+              <span className="inline-block mt-2 text-[10px] bg-amber-50 text-amber-800 border border-amber-200 font-bold px-2 py-0.5 rounded-full">
+                {lang === "hi" ? "आज देय" : "Due Today"}
+              </span>
+            ) : (
+              <span className="inline-block mt-2 text-[10px] bg-emerald-50 text-emerald-700 font-semibold px-2 py-0.5 rounded-full">
+                {lang === "hi" ? "सभी पूर्ण" : "All Caught Up"}
+              </span>
+            )}
+          </div>
+          <span className="text-xs text-[#1a73e8] font-bold group-hover:translate-x-0.5 transition-transform">
+            {lang === "hi" ? "कार्य देखें →" : "View Tasks →"}
+          </span>
         </Link>
       </div>
 
-      {/* Compact Notification & Ringtone Pill */}
-      <PhoneNotificationBanner userCode={employeeCode} isEmployee={true} />
+      {/* Staff Services 4-Tile Strip matching Ref 1 */}
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-between px-1">
+          <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wider">
+            {lang === "hi" ? "स्टाफ सेवाएं" : "Staff Services"}
+          </h3>
+          <Link href="/app/payroll" className="text-[11px] font-bold text-blue-600 flex items-center gap-0.5">
+            <span>{lang === "hi" ? "सभी देखें" : "All"}</span>
+            <ChevronRight size={13} />
+          </Link>
+        </div>
 
-      {/* Yellow Warning Card */}
-      <div className="bg-amber-50/70 border border-amber-200/80 rounded-3xl p-5 space-y-3">
-        <div className="flex items-start gap-3">
-          <div className="w-6 h-6 rounded-full bg-amber-200/80 text-amber-800 flex items-center justify-center font-bold text-xs shrink-0 mt-0.5">
-            !
+        <div className="grid grid-cols-4 gap-2">
+          <Link
+            href="/app/leaves"
+            className="bg-white border border-slate-200/90 hover:border-blue-300 rounded-2xl p-2.5 flex flex-col items-center justify-center text-center gap-1.5 shadow-2xs min-h-[76px]"
+          >
+            <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+              <Calendar size={18} />
+            </div>
+            <span className="text-[11px] font-bold text-slate-800 leading-tight">
+              {lang === "hi" ? "छुट्टियां" : "Leaves"}
+            </span>
+          </Link>
+
+          <button
+            type="button"
+            onClick={() => {
+              setAdvanceError(null);
+              setShowAdvanceModal(true);
+            }}
+            className="bg-white border border-slate-200/90 hover:border-emerald-300 rounded-2xl p-2.5 flex flex-col items-center justify-center text-center gap-1.5 shadow-2xs min-h-[76px] cursor-pointer"
+          >
+            <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
+              <DollarSign size={18} />
+            </div>
+            <span className="text-[11px] font-bold text-slate-800 leading-tight">
+              {lang === "hi" ? "एडवांस" : "Advance"}
+            </span>
+          </button>
+
+          <Link
+            href="/app/complaints"
+            className="bg-white border border-slate-200/90 hover:border-purple-300 rounded-2xl p-2.5 flex flex-col items-center justify-center text-center gap-1.5 shadow-2xs min-h-[76px]"
+          >
+            <div className="w-9 h-9 rounded-xl bg-purple-50 text-purple-600 flex items-center justify-center">
+              <Headphones size={18} />
+            </div>
+            <span className="text-[11px] font-bold text-slate-800 leading-tight">
+              {lang === "hi" ? "हेल्पडेस्क" : "Helpdesk"}
+            </span>
+          </Link>
+
+          <Link
+            href="/app/payroll"
+            className="bg-white border border-slate-200/90 hover:border-amber-300 rounded-2xl p-2.5 flex flex-col items-center justify-center text-center gap-1.5 shadow-2xs min-h-[76px]"
+          >
+            <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
+              <Wallet size={18} />
+            </div>
+            <span className="text-[11px] font-bold text-slate-800 leading-tight">
+              {lang === "hi" ? "पेस्लिप" : "Payslip"}
+            </span>
+          </Link>
+        </div>
+      </div>
+
+      {/* Compact Time Correction & Shift Support Row */}
+      <div className="bg-white border border-slate-200/90 rounded-2xl p-3.5 flex items-center justify-between gap-3 shadow-2xs">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-700 border border-amber-200 flex items-center justify-center shrink-0">
+            <Bell size={16} />
           </div>
-          <div className="space-y-0.5">
-            <h4 className="text-sm font-bold text-slate-900">
-              {lang === "hi" ? "आज के दिन ध्यान देने की आवश्यकता है।" : "This day needs attention."}
+          <div className="min-w-0">
+            <h4 className="text-xs font-bold text-slate-900 truncate">
+              {lang === "hi" ? "समय सुधार / शिफ्ट सहायता" : "Attendance Time Correction"}
             </h4>
-            <p className="text-xs text-slate-600 leading-relaxed">
+            <p className="text-[11px] text-slate-500 truncate">
               {lang === "hi"
-                ? `आपकी शिफ्ट का समय ${shiftStart} - ${shiftEnd} (${requiredDailyHours} घंटे आवश्यक) है। छूटे हुए या अपूर्ण समय का कारण बताने के लिए सुधार अनुरोध खोलें।`
-                : `Your shift timing is ${shiftStart} - ${shiftEnd} (${requiredDailyHours} hrs required). Open corrections to explain missing or incomplete time.`}
+                ? `शिफ्ट ${shiftStart} - ${shiftEnd} • छूटे हुए पंच ठीक करें`
+                : `Shift ${shiftStart} - ${shiftEnd} • Fix missed check-in/out`}
             </p>
           </div>
         </div>
-
         <button
-          onClick={() => setShowCorrectionModal(true)}
-          className="w-full sm:w-auto px-4 py-2 bg-white hover:bg-amber-100 text-slate-900 border border-amber-300/80 rounded-xl text-xs font-bold transition-colors shadow-2xs cursor-pointer block text-center"
+          type="button"
+          onClick={() => {
+            setCorrectionError(null);
+            setShowCorrectionModal(true);
+          }}
+          className="px-3 min-h-[38px] bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold shrink-0 cursor-pointer"
         >
-          {lang === "hi" ? "सुधार अनुरोध दर्ज करें" : "Go to corrections"}
+          {lang === "hi" ? "अनुरोध करें" : "Request"}
         </button>
-      </div>
-
-      {/* Action Cards Grid */}
-      
-
-      {/* Quick Action Cards: Leaves, Complaints & Advances */}
-      <div className="space-y-3 pt-2">
-        <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider px-1">
-          {lang === "hi" ? "कर्मचारी सुविधाएं व आवेदन" : "Staff Services & Support"}
-        </h3>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {/* Leave Application Card */}
-          <Link
-            href="/app/leaves"
-            className="bg-white border border-slate-200 hover:border-blue-400 rounded-3xl p-4 sm:p-5 flex items-center justify-between shadow-2xs hover:shadow-md transition-all group"
-          >
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-11 h-11 rounded-2xl bg-blue-50 text-blue-600 group-hover:bg-blue-600 group-hover:text-white flex items-center justify-center text-sm font-bold shadow-xs shrink-0 transition-colors">
-                <Calendar className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <h4 className="text-sm font-bold text-slate-900 group-hover:text-blue-600 transition-colors truncate">
-                  {lang === "hi" ? "छुट्टियां (Leaves)" : "Leave Applications"}
-                </h4>
-                <p className="text-[11px] text-slate-500 truncate">
-                  {lang === "hi" ? "अवकाश आवेदन व पूर्व स्थिति" : "Apply planned or medical leave"}
-                </p>
-              </div>
-            </div>
-            <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-blue-600 group-hover:translate-x-1 transition-all shrink-0 ml-2" />
-          </Link>
-
-          {/* Complaints & Incident Alerts Card */}
-          <Link
-            href="/app/complaints"
-            className="bg-white border border-slate-200 hover:border-amber-400 rounded-3xl p-4 sm:p-5 flex items-center justify-between shadow-2xs hover:shadow-md transition-all group"
-          >
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-11 h-11 rounded-2xl bg-amber-50 text-amber-600 group-hover:bg-amber-600 group-hover:text-white flex items-center justify-center text-sm font-bold shadow-xs shrink-0 transition-colors">
-                <Bell className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <h4 className="text-sm font-bold text-slate-900 group-hover:text-amber-600 transition-colors truncate">
-                  {lang === "hi" ? "शिकायतें व सुझाव (Alerts)" : "Complaints & Incident Alerts"}
-                </h4>
-                <p className="text-[11px] text-slate-500 truncate">
-                  {lang === "hi" ? "गोदाम समस्या या तत्काल रिपोर्ट" : "Report godown or machinery issue"}
-                </p>
-              </div>
-            </div>
-            <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-amber-600 group-hover:translate-x-1 transition-all shrink-0 ml-2" />
-          </Link>
-        </div>
-
-        {/* Salary Advance & Payslips Quick Row */}
-        <div className="bg-gradient-to-r from-indigo-50/70 via-purple-50/40 to-slate-50 border border-indigo-100/80 rounded-2xl p-3.5 flex items-center justify-between gap-2">
-          <Link href="/app/payroll" className="flex items-center gap-2.5 min-w-0 flex-1 group">
-            <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold shadow-xs shrink-0">
-              <DollarSign className="w-4 h-4" />
-            </div>
-            <div className="min-w-0">
-              <h5 className="text-xs font-bold text-slate-900 group-hover:text-indigo-700 truncate">
-                {lang === "hi" ? "वेतन अग्रिम व पेस्लिप" : "Salary, Advances & Payslip"}
-              </h5>
-              <p className="text-[11px] text-slate-500 truncate">
-                {lang === "hi" ? "स्थिति, खाता और मासिक स्लिप देखें" : "View advance status & monthly payslip"}
-              </p>
-            </div>
-          </Link>
-          <button
-            type="button"
-            onClick={() => setShowAdvanceModal(true)}
-            className="px-3.5 min-h-[40px] bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer shrink-0 shadow-xs"
-          >
-            {lang === "hi" ? "अग्रिम मांगें" : "Apply"}
-          </button>
-        </div>
       </div>
 
       {/* CHECK-IN MODAL (GPS VERIFIED - 1 TAP) */}

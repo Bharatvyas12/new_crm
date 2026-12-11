@@ -4,13 +4,16 @@
 let sharedAudioCtx: AudioContext | null = null;
 let isAudioUnlocked = false;
 
+type AudioWindow = Window & { webkitAudioContext?: typeof AudioContext };
+const DIRECT_RENDER_URL = "https://new-crm-c339.onrender.com/api/v1";
+
 /**
  * Unlocks AudioContext on user gesture (required by iOS Safari and Android Chrome)
  */
 export const unlockAudio = () => {
   if (typeof window === "undefined" || isAudioUnlocked) return;
   try {
-    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+    const AudioContextClass = window.AudioContext || (window as AudioWindow).webkitAudioContext;
     if (!AudioContextClass) return;
     if (!sharedAudioCtx) sharedAudioCtx = new AudioContextClass();
     if (sharedAudioCtx.state === "suspended") {
@@ -39,7 +42,7 @@ if (typeof window !== "undefined") {
 export const playNotificationTune = () => {
   if (typeof window === "undefined") return;
   try {
-    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+    const AudioContextClass = window.AudioContext || (window as AudioWindow).webkitAudioContext;
     if (!AudioContextClass) return;
 
     if (!sharedAudioCtx) sharedAudioCtx = new AudioContextClass();
@@ -108,6 +111,31 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
+function arraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+async function fetchActiveVapidPublicKey(apiBaseUrl: string): Promise<string> {
+  for (const base of [apiBaseUrl, DIRECT_RENDER_URL]) {
+    try {
+      const res = await fetch(`${base}/sync/vapid-public-key`, { cache: "no-store" });
+      if (res.ok) {
+        const body = await res.json().catch(() => ({}));
+        if (typeof body?.publicKey === "string" && body.publicKey.trim()) {
+          return body.publicKey.trim();
+        }
+      }
+    } catch {
+      // try next base URL
+    }
+  }
+  return VAPID_PUBLIC_KEY;
+}
+
 /**
  * Subscribes the device to background OS push notifications via W3C Push Service
  */
@@ -117,6 +145,13 @@ export const subscribeToWebPush = async (userCode?: string): Promise<boolean> =>
   }
 
   try {
+    const { API_BASE_URL } = await import("@/lib/api");
+    const { getSyncToken } = await import("@/lib/syncEngine");
+    const token = getSyncToken();
+    if (!token) {
+      return false;
+    }
+
     // 1. Ensure service worker is registered
     await navigator.serviceWorker.register("/sw.js").catch((err) => {
       console.warn("[WebPush] sw.js registration note:", err);
@@ -125,13 +160,22 @@ export const subscribeToWebPush = async (userCode?: string): Promise<boolean> =>
     const reg = await navigator.serviceWorker.ready;
     if (!reg.pushManager) return false;
 
-    // 2. Check existing subscription or subscribe
+    // 2. Compare existing subscription key against backend VAPID key; re-subscribe if drifted
+    const activeVapidKey = await fetchActiveVapidPublicKey(API_BASE_URL);
+    const expectedKeyBytes = urlBase64ToUint8Array(activeVapidKey);
+
     let subscription = await reg.pushManager.getSubscription();
+    if (subscription?.options?.applicationServerKey) {
+      const existingBytes = new Uint8Array(subscription.options.applicationServerKey);
+      if (!arraysEqual(existingBytes, expectedKeyBytes)) {
+        await subscription.unsubscribe().catch(() => {});
+        subscription = null;
+      }
+    }
     if (!subscription) {
-      const applicationServerKey = urlBase64ToUint8Array(VAPID_PUBLIC_KEY);
       subscription = await reg.pushManager.subscribe({
         userVisibleOnly: true,
-        applicationServerKey: applicationServerKey as unknown as BufferSource,
+        applicationServerKey: expectedKeyBytes as unknown as BufferSource,
       });
     }
 
@@ -140,36 +184,42 @@ export const subscribeToWebPush = async (userCode?: string): Promise<boolean> =>
       let resolvedCode = (userCode || "").trim();
       if (!resolvedCode) {
         try {
-          const rawUser = localStorage.getItem("wcrm_user") || localStorage.getItem("wcrm_last_user");
+          const rawUser = localStorage.getItem("wcrm_user");
           if (rawUser) {
             const parsed = JSON.parse(rawUser);
             resolvedCode =
-              parsed?.employee_id ||
-              (parsed?.role === "ADMIN" ? "ADMIN" : parsed?.id) ||
-              "";
+              parsed?.role === "ADMIN"
+                ? "ADMIN"
+                : parsed?.employee_id || parsed?.id || "";
           }
         } catch {}
       }
       const code = (resolvedCode || "ALL").trim().toUpperCase();
 
-      // 3. Send subscription to backend
-      const { API_BASE_URL } = await import("@/lib/api");
-      const { getSyncToken } = await import("@/lib/syncEngine");
-      const token = getSyncToken();
-      const res = await fetch(`${API_BASE_URL}/sync/push-subscribe`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(token ? { "X-Sync-Token": token } : {}),
-        },
-        body: JSON.stringify({
-          subscription: subJSON,
-          employeeCode: code,
-          userAgent: navigator.userAgent,
-        }),
-      }).catch((e) => console.log("[WebPush] Backend subscribe note:", e));
-
-      return res ? res.ok : true;
+      // 3. Send subscription to backend (with DIRECT_RENDER_URL fallback)
+      const bodyStr = JSON.stringify({
+        subscription: subJSON,
+        employeeCode: code,
+        userAgent: navigator.userAgent,
+      });
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Sync-Token": token,
+      };
+      for (const base of [API_BASE_URL, DIRECT_RENDER_URL]) {
+        try {
+          const res = await fetch(`${base}/sync/push-subscribe`, {
+            method: "POST",
+            headers,
+            body: bodyStr,
+          });
+          if (res.ok) return true;
+          if (res.status < 500) return false;
+        } catch {
+          // retry next URL
+        }
+      }
+      return false;
     }
     return false;
   } catch (err) {
@@ -181,30 +231,61 @@ export const subscribeToWebPush = async (userCode?: string): Promise<boolean> =>
 /**
  * Triggers an immediate backend Web Push to test sound and vibration on phone
  */
-export const triggerTestPhonePush = async (): Promise<{ success: boolean; registered: number; message: string }> => {
+export const triggerTestPhonePush = async (
+  scope?: "ADMIN" | "ALL"
+): Promise<{ success: boolean; registered: number; sent?: number; message: string }> => {
   try {
     const { API_BASE_URL } = await import("@/lib/api");
     const { getSyncToken } = await import("@/lib/syncEngine");
     const token = getSyncToken();
-    const res = await fetch(`${API_BASE_URL}/sync/test-push`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(token ? { "X-Sync-Token": token } : {}),
-      },
-    });
-    if (res.ok) {
-      const data = await res.json();
+    if (!token) {
       return {
-        success: true,
-        registered: data.registered_subscribers || 0,
-        message: `Alert dispatched to ${data.registered_subscribers || 0} phone(s)!`,
+        success: false,
+        registered: 0,
+        message: "Please sign in again to test server Web Push alerts.",
       };
     }
-    return { success: false, registered: 0, message: "Backend error triggering push." };
-  } catch (e: any) {
+
+    let lastError = "Backend error triggering push.";
+    for (const base of [API_BASE_URL, DIRECT_RENDER_URL]) {
+      try {
+        const res = await fetch(`${base}/sync/test-push`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Sync-Token": token,
+          },
+          body: JSON.stringify(scope ? { scope } : {}),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          const regCount = data.registered_subscribers || 0;
+          const sentCount = typeof data.sent_count === "number" ? data.sent_count : regCount;
+          return {
+            success: true,
+            registered: regCount,
+            sent: sentCount,
+            message: `Alert sent to ${sentCount}/${regCount} subscribed phone(s)!`,
+          };
+        }
+        lastError =
+          typeof data?.detail === "string"
+            ? data.detail
+            : `Push test failed (HTTP ${res.status}).`;
+        if (res.status < 500) {
+          return { success: false, registered: 0, message: lastError };
+        }
+      } catch (err: unknown) {
+        if (err instanceof Error && err.message) {
+          lastError = err.message;
+        }
+      }
+    }
+    return { success: false, registered: 0, message: lastError };
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : "Network error";
     console.error("[WebPush] Test push error:", e);
-    return { success: false, registered: 0, message: e.message || "Network error" };
+    return { success: false, registered: 0, message: msg };
   }
 };
 
@@ -289,7 +370,7 @@ export const sendSystemPhoneNotification = async (
             vibrate: [200, 100, 200, 100, 300],
             tag: "crm-alert-" + Date.now(),
             renotify: true,
-          } as any);
+          } as NotificationOptions & { vibrate?: number[]; renotify?: boolean });
           return;
         }
       }

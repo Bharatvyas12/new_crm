@@ -633,23 +633,34 @@ export default function EmployeeOrdersPage() {
         )}
       </div>
 
-      {/* Tabs */}
-      <div className="flex bg-slate-100 p-1 rounded-xl gap-1">
+      {/* Tabs (Ref 2 Segmented Underline Strip + Red Count Pill) */}
+      <div className="flex bg-white border border-slate-200 rounded-2xl px-2 pt-1.5 shadow-xs gap-1">
         <button
           onClick={() => setTab("pool")}
-          className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1.5 ${
-            tab === "pool" ? "bg-white text-slate-900 shadow-xs border border-slate-200" : "text-slate-500 hover:text-slate-900"
+          className={`flex-1 min-h-[44px] pb-2.5 pt-2 text-xs font-extrabold border-b-2 transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+            tab === "pool"
+              ? "border-[#1a73e8] text-[#1a73e8]"
+              : "border-transparent text-slate-500 hover:text-slate-900"
           }`}
         >
           <Package size={14} />
-          <span>
-            {lang === "hi" ? "उपलब्ध पूल" : "Available Pool"} ({poolOrders.length})
+          <span>{lang === "hi" ? "पूल" : "Pool"}</span>
+          <span
+            className={`px-1.5 py-0.5 rounded-full text-[10px] font-black leading-none ${
+              poolOrders.length > 0
+                ? "bg-red-500 text-white"
+                : "bg-slate-100 text-slate-500"
+            }`}
+          >
+            {poolOrders.length}
           </span>
         </button>
         <button
           onClick={() => setTab("my")}
-          className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1.5 ${
-            tab === "my" ? "bg-white text-slate-900 shadow-xs border border-slate-200" : "text-slate-500 hover:text-slate-900"
+          className={`flex-1 min-h-[44px] pb-2.5 pt-2 text-xs font-extrabold border-b-2 transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+            tab === "my"
+              ? "border-[#1a73e8] text-[#1a73e8]"
+              : "border-transparent text-slate-500 hover:text-slate-900"
           }`}
         >
           <Truck size={14} />
@@ -659,13 +670,15 @@ export default function EmployeeOrdersPage() {
         </button>
         <button
           onClick={() => setTab("all")}
-          className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1.5 ${
-            tab === "all" ? "bg-white text-slate-900 shadow-xs border border-slate-200" : "text-slate-500 hover:text-slate-900"
+          className={`flex-1 min-h-[44px] pb-2.5 pt-2 text-xs font-extrabold border-b-2 transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+            tab === "all"
+              ? "border-[#1a73e8] text-[#1a73e8]"
+              : "border-transparent text-slate-500 hover:text-slate-900"
           }`}
         >
           <Users size={14} />
           <span>
-            {lang === "hi" ? "दुकान के सभी" : "All Orders"} ({allOrders.length})
+            {lang === "hi" ? "सभी" : "All"} ({allOrders.length})
           </span>
         </button>
       </div>
@@ -763,38 +776,40 @@ export default function EmployeeOrdersPage() {
                   key={order.id}
                   initial={{ opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
-                  className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs space-y-3"
+                  className="bg-white border border-slate-200 rounded-3xl p-4 sm:p-5 shadow-xs space-y-3"
                 >
-                  <div className="flex items-start justify-between">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-xs font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded border border-blue-100">
-                          {order.orderCode}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-mono text-xs font-black text-slate-900">
+                          #{order.orderCode}
                         </span>
-                        {order.priority && order.priority !== "Normal" && (
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-red-100 text-red-700 border border-red-200">
-                            {order.priority}
-                          </span>
-                        )}
                         {(order.createdByName?.toLowerCase() === employeeName.toLowerCase() ||
                           order.createdByRole === "EMPLOYEE") && (
                           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                            ✓ {lang === "hi" ? "आपने ब्रॉडकास्ट किया" : "Broadcasted by You"}
+                            ✓ {lang === "hi" ? "आपने ब्रॉडकास्ट किया" : "Broadcasted"}
                           </span>
                         )}
                       </div>
-                      <h3 className="font-bold text-slate-900 text-sm mt-1">{order.customerName}</h3>
+                      <h3 className="font-extrabold text-slate-900 text-base mt-1 leading-snug">{order.customerName}</h3>
+                      {order.itemsDescription && (
+                        <p className="text-xs text-slate-500 mt-0.5 line-clamp-2">
+                          {order.itemsCount} {lang === "hi" ? "आइटम" : order.itemsCount === 1 ? "Item" : "Items"} • {order.itemsDescription}
+                        </p>
+                      )}
                     </div>
-                    <span className="text-[11px] font-medium text-slate-500 bg-slate-100 px-2.5 py-1 rounded-full">
-                      {order.itemsCount} {order.itemsCount === 1 ? (lang === "hi" ? "आइटम" : "Item") : (lang === "hi" ? "आइटम" : "Items")}
-                    </span>
+                    <div className="flex flex-col items-end gap-1.5 shrink-0">
+                      {order.priority && order.priority !== "Normal" ? (
+                        <span className="text-[10px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-red-500 text-white shadow-xs">
+                          {order.priority}
+                        </span>
+                      ) : (
+                        <span className="text-[11px] font-bold text-slate-600 bg-slate-100 px-2.5 py-0.5 rounded-full">
+                          {order.itemsCount} {lang === "hi" ? "आइटम" : order.itemsCount === 1 ? "Item" : "Items"}
+                        </span>
+                      )}
+                    </div>
                   </div>
-
-                  {order.itemsDescription && (
-                    <p className="text-xs text-slate-600 bg-slate-50 p-2.5 rounded-xl border border-slate-100">
-                      <strong>{lang === "hi" ? "सामान सूची:" : "Items:"}</strong> {order.itemsDescription}
-                    </p>
-                  )}
 
                   <div className="space-y-1 text-xs text-slate-600">
                     {order.address && (
@@ -806,7 +821,7 @@ export default function EmployeeOrdersPage() {
                     {order.phone && order.phone !== "—" && (
                       <div className="flex items-center gap-1.5 text-slate-600">
                         <Phone size={13} className="text-slate-400 shrink-0" />
-                        <a href={`tel:${order.phone}`} className="text-blue-600 font-medium hover:underline">
+                        <a href={`tel:${order.phone}`} className="text-[#1a73e8] font-semibold hover:underline">
                           {order.phone}
                         </a>
                       </div>
@@ -814,12 +829,12 @@ export default function EmployeeOrdersPage() {
                   </div>
 
                   {order.notes && (
-                    <p className="text-[11px] text-amber-800 bg-amber-50 p-2 rounded-lg border border-amber-200">
+                    <p className="text-[11px] text-amber-800 bg-amber-50 p-2.5 rounded-2xl border border-amber-200">
                       <strong>{lang === "hi" ? "विशेष निर्देश:" : "Note:"}</strong> {order.notes}
                     </p>
                   )}
 
-                  <div className="flex items-center gap-2 pt-1 border-t border-slate-100">
+                  <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
                     {/* View Slips */}
                     {slips.length > 0 && (
                       <button
@@ -827,10 +842,10 @@ export default function EmployeeOrdersPage() {
                           setViewingParchi(order);
                           setActiveSlipIndex(0);
                         }}
-                        className="px-3 py-2 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                        className="min-h-[44px] px-3.5 py-2 bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-200 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                       >
-                        <FileText size={13} className="text-amber-600" />
-                        <span>{lang === "hi" ? "पर्ची" : "Slip"} {slips.length > 1 ? `(${slips.length})` : ""}</span>
+                        <FileText size={13} className="text-slate-600" />
+                        <span>{lang === "hi" ? "पर्ची देखें" : "View Slip"} {slips.length > 1 ? `(${slips.length})` : ""}</span>
                       </button>
                     )}
 
@@ -838,18 +853,18 @@ export default function EmployeeOrdersPage() {
                     {isEditableBeforeTransit(order.status) && (
                       <button
                         onClick={() => handleOpenEditModal(order)}
-                        className="px-3 py-2 bg-slate-100 hover:bg-amber-100 text-amber-800 border border-slate-200 hover:border-amber-300 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                        className="min-h-[44px] px-3 py-2 bg-slate-100 hover:bg-amber-100 text-amber-800 border border-slate-200 hover:border-amber-300 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
                         title="Edit Order"
                       >
                         <Edit3 size={13} />
-                        <span>{lang === "hi" ? "बदलाव करें" : "Edit"}</span>
+                        <span>{lang === "hi" ? "बदलाव" : "Edit"}</span>
                       </button>
                     )}
 
                     <button
                       onClick={() => handleClaim(order)}
                       disabled={claimedId === order.id}
-                      className="flex-1 py-2.5 bg-blue-600 text-white font-bold rounded-xl text-xs hover:bg-blue-700 transition-colors flex items-center justify-center gap-2 shadow-xs cursor-pointer"
+                      className="flex-1 min-h-[44px] py-2.5 bg-[#1a73e8] text-white font-extrabold rounded-xl text-xs hover:bg-blue-700 transition-colors flex items-center justify-center gap-2 shadow-xs cursor-pointer active:scale-[0.99]"
                     >
                       <Package size={14} />
                       <span>
@@ -858,8 +873,8 @@ export default function EmployeeOrdersPage() {
                             ? "असाइन हो रहा है..."
                             : "Claiming..."
                           : lang === "hi"
-                          ? "यह ऑर्डर क्लेम करें"
-                          : "Claim This Order"}
+                          ? "ऑर्डर क्लेम करें"
+                          : "Claim Order"}
                       </span>
                     </button>
                   </div>
@@ -891,29 +906,48 @@ export default function EmployeeOrdersPage() {
                 ? order.receiptPhotos
                 : (order.receiptPhoto ? [order.receiptPhoto] : []);
 
+              const stepIndex =
+                order.status === "Delivered"
+                  ? 4
+                  : order.status === "In Transit"
+                  ? 3
+                  : ["Packed", "Ready"].includes(order.status)
+                  ? 2
+                  : order.status === "Packing"
+                  ? 1
+                  : 0;
+              const progressPct = (stepIndex / 4) * 100;
+              const steps = [
+                { key: "claim", label: lang === "hi" ? "स्वीकृत" : "Claim" },
+                { key: "pack", label: lang === "hi" ? "पैकिंग" : "Pack" },
+                { key: "ready", label: lang === "hi" ? "तैयार" : "Ready" },
+                { key: "transit", label: lang === "hi" ? "रास्ते में" : "Transit" },
+                { key: "done", label: lang === "hi" ? "पूर्ण" : "Done" },
+              ];
+
               return (
                 <motion.div
                   key={order.id}
                   initial={{ opacity: 0 }}
                   animate={{ opacity: 1 }}
-                  className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs space-y-3"
+                  className="bg-white border border-slate-200 rounded-3xl p-4 sm:p-5 shadow-xs space-y-3"
                 >
-                  <div className="flex items-start justify-between">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-xs font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded border border-blue-100">
-                          {order.orderCode}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-mono text-xs font-black text-slate-900">
+                          #{order.orderCode} • {order.status}
                         </span>
                         {order.priority && order.priority !== "Normal" && (
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-red-100 text-red-700 border border-red-200">
+                          <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-red-500 text-white">
                             {order.priority}
                           </span>
                         )}
                       </div>
-                      <h3 className="font-bold text-slate-900 text-sm mt-1">{order.customerName}</h3>
+                      <h3 className="font-extrabold text-slate-900 text-sm mt-1">{order.customerName}</h3>
                     </div>
                     <span
-                      className={`text-xs px-2.5 py-0.5 rounded-full font-bold border ${
+                      className={`text-[11px] px-2.5 py-0.5 rounded-full font-bold border shrink-0 ${
                         order.status === "Delivered"
                           ? "bg-emerald-100 text-emerald-800 border-emerald-300"
                           : order.status === "Ready"
@@ -930,7 +964,7 @@ export default function EmployeeOrdersPage() {
                   </div>
 
                   {order.itemsDescription && (
-                    <p className="text-xs text-slate-600 bg-slate-50 p-2.5 rounded-xl border border-slate-100">
+                    <p className="text-xs text-slate-600 bg-slate-50 p-2.5 rounded-2xl border border-slate-100">
                       <strong>{lang === "hi" ? "सामान:" : "Items"} ({order.itemsCount}):</strong> {order.itemsDescription}
                     </p>
                   )}
@@ -945,7 +979,7 @@ export default function EmployeeOrdersPage() {
                     {order.phone && order.phone !== "—" && (
                       <div className="flex items-center gap-1.5">
                         <Phone size={13} className="text-slate-400 shrink-0" />
-                        <a href={`tel:${order.phone}`} className="text-blue-600 font-semibold hover:underline">
+                        <a href={`tel:${order.phone}`} className="text-[#1a73e8] font-semibold hover:underline">
                           Call {order.phone}
                         </a>
                       </div>
@@ -961,10 +995,10 @@ export default function EmployeeOrdersPage() {
                           setViewingParchi(order);
                           setActiveSlipIndex(0);
                         }}
-                        className="flex-1 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                        className="flex-1 min-h-[40px] py-1.5 bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-200 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
                       >
                         <FileText size={13} />
-                        <span>{lang === "hi" ? "पर्ची देखें" : "View Slips"} {slips.length > 1 ? `(${slips.length})` : ""}</span>
+                        <span>{lang === "hi" ? "पर्ची देखें" : "View Slip"} {slips.length > 1 ? `(${slips.length})` : ""}</span>
                       </button>
                     )}
 
@@ -973,7 +1007,7 @@ export default function EmployeeOrdersPage() {
                       <button
                         type="button"
                         onClick={() => handleOpenEditModal(order)}
-                        className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1 cursor-pointer"
+                        className="min-h-[40px] px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1 cursor-pointer"
                       >
                         <Edit3 size={13} />
                         <span>{lang === "hi" ? "संपादित करें" : "Edit"}</span>
@@ -982,7 +1016,7 @@ export default function EmployeeOrdersPage() {
                   </div>
 
                   {/* Staff Packer & Driver Details Badge */}
-                  <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/70 text-xs space-y-1">
+                  <div className="p-2.5 rounded-2xl bg-slate-50 border border-slate-200/70 text-xs space-y-1">
                     <div className="flex items-center justify-between">
                       <span className="text-slate-500 font-medium">
                         {lang === "hi" ? "माल पैक किया:" : "Packed by:"}
@@ -1019,30 +1053,53 @@ export default function EmployeeOrdersPage() {
                     </div>
                   </div>
 
-                  {/* 5-Step Progress Tracker */}
-                  <div className="grid grid-cols-5 gap-1 pt-1 text-[9px] sm:text-[10px] text-center font-bold">
-                    <span className={`p-1 rounded ${order.status === "Claimed" ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700"}`}>
-                      1. {lang === "hi" ? "स्वीकृत" : "Claim"}
-                    </span>
-                    <span className={`p-1 rounded ${order.status === "Packing" ? "bg-indigo-600 text-white" : ["Packed", "Ready", "In Transit", "Delivered"].includes(order.status) ? "bg-slate-100 text-slate-700" : "bg-slate-50 text-slate-400"}`}>
-                      2. {lang === "hi" ? "पैकिंग" : "Pack"}
-                    </span>
-                    <span className={`p-1 rounded ${["Packed", "Ready"].includes(order.status) ? "bg-purple-600 text-white" : ["In Transit", "Delivered"].includes(order.status) ? "bg-slate-100 text-slate-700" : "bg-slate-50 text-slate-400"}`}>
-                      3. {lang === "hi" ? "तैयार" : "Ready"}
-                    </span>
-                    <span className={`p-1 rounded ${order.status === "In Transit" ? "bg-amber-600 text-white animate-pulse" : order.status === "Delivered" ? "bg-slate-100 text-slate-700" : "bg-slate-50 text-slate-400"}`}>
-                      4. {lang === "hi" ? "रास्ते में" : "Transit"}
-                    </span>
-                    <span className={`p-1 rounded ${order.status === "Delivered" ? "bg-emerald-600 text-white" : "bg-slate-50 text-slate-400"}`}>
-                      5. {lang === "hi" ? "पूर्ण" : "Done"}
-                    </span>
+                  {/* Visual Connected 5-Step Progress Stepper (Ref 2) */}
+                  <div className="relative pt-2 pb-1">
+                    <div className="absolute left-[10%] right-[10%] top-[18px] h-0.5 bg-slate-200 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-[#1a73e8] transition-all duration-300"
+                        style={{ width: `${progressPct}%` }}
+                      />
+                    </div>
+                    <div className="relative grid grid-cols-5 text-center">
+                      {steps.map((s, idx) => {
+                        const isDone = idx < stepIndex || (idx === 4 && stepIndex === 4);
+                        const isCurrent = idx === stepIndex && stepIndex < 4;
+                        return (
+                          <div key={s.key} className="flex flex-col items-center gap-1">
+                            <span
+                              className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-black transition-all ${
+                                isDone
+                                  ? "bg-[#1a73e8] text-white shadow-xs"
+                                  : isCurrent
+                                  ? "bg-white border-2 border-[#1a73e8] text-[#1a73e8] ring-4 ring-blue-100"
+                                  : "bg-white border-2 border-slate-200 text-slate-400"
+                              }`}
+                            >
+                              {isDone ? "✓" : idx + 1}
+                            </span>
+                            <span
+                              className={`text-[10px] font-bold ${
+                                isCurrent
+                                  ? "text-[#1a73e8]"
+                                  : isDone
+                                  ? "text-slate-700"
+                                  : "text-slate-400"
+                              }`}
+                            >
+                              {s.label}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
 
                   {/* Contextual Action Buttons */}
                   {order.status === "Claimed" && (
                     <button
                       onClick={() => advanceStatus(order)}
-                      className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs transition-colors flex items-center justify-center gap-2 shadow-xs cursor-pointer active:scale-95"
+                      className="w-full min-h-[44px] py-2.5 bg-[#1a73e8] hover:bg-blue-700 text-white font-extrabold rounded-xl text-xs transition-colors flex items-center justify-center gap-2 shadow-xs cursor-pointer active:scale-[0.99]"
                     >
                       <Package size={14} />
                       <span>{lang === "hi" ? "पैकिंग शुरू करें" : "Start Packing"}</span>
@@ -1052,7 +1109,7 @@ export default function EmployeeOrdersPage() {
                   {order.status === "Packing" && (
                     <button
                       onClick={() => advanceStatus(order)}
-                      className="w-full py-2.5 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-xl text-xs transition-colors flex items-center justify-center gap-2 shadow-xs cursor-pointer active:scale-95"
+                      className="w-full min-h-[44px] py-2.5 bg-[#1a73e8] hover:bg-blue-700 text-white font-extrabold rounded-xl text-xs transition-colors flex items-center justify-center gap-2 shadow-xs cursor-pointer active:scale-[0.99]"
                     >
                       <CheckCircle size={14} />
                       <span>{lang === "hi" ? "पैकिंग पूरी - तैयार मार्क करें" : "Mark Packed & Ready"}</span>

@@ -14,7 +14,7 @@ import {
   getSyncToken,
   getOrCreateDeviceId,
 } from "@/lib/syncEngine";
-import { unlockAudio } from "@/lib/phoneNotifications";
+import { unlockAudio, ensureWebPushSubscribed } from "@/lib/phoneNotifications";
 import { ArrowRight, ShieldCheck, AlertTriangle, RefreshCw } from "lucide-react";
 
 export default function LoginPage() {
@@ -114,6 +114,7 @@ export default function LoginPage() {
         sessionStorage.setItem("wcrm_admin_unlocked", "true");
       }
       login(res.user);
+      void ensureWebPushSubscribed("ADMIN");
       void pullStoreFromCloud(true);
       setIsSubmitting(false);
       router.push("/admin");
@@ -131,6 +132,7 @@ export default function LoginPage() {
       sessionId: res.sessionId,
     });
     login(res.user);
+    void ensureWebPushSubscribed(res.user.employee_id);
     void pullStoreFromCloud(true);
     setIsSubmitting(false);
     router.push("/app");

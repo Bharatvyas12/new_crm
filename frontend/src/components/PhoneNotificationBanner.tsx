@@ -1,10 +1,9 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
-import { Bell, Volume2, CheckCircle2, AlertTriangle, Smartphone, Sparkles, X, ChevronDown, ChevronUp } from "lucide-react";
+import { Bell, Volume2, CheckCircle2, AlertTriangle, Smartphone, Sparkles, ChevronDown, ChevronUp } from "lucide-react";
 import {
   requestPhoneNotificationPermission,
-  isNotificationPermissionGranted,
   triggerTestPhonePush,
   playNotificationTune,
   ensureWebPushSubscribed,
@@ -20,35 +19,31 @@ export function PhoneNotificationBanner({ userCode = "E001", isEmployee = true }
   const { lang } = useLanguage();
   const [mounted, setMounted] = useState(false);
   const [hasPermission, setHasPermission] = useState(false);
-  const [permissionState, setPermissionState] = useState<NotificationPermission | "unsupported">("default");
   const [isIOSWeb, setIsIOSWeb] = useState(false);
-  const [isStandalone, setIsStandalone] = useState(false);
   const [loading, setLoading] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [minimized, setMinimized] = useState(true);
 
   useEffect(() => {
-    setMounted(true);
     if (typeof window === "undefined") return;
+    void Promise.resolve().then(() => {
+      setMounted(true);
 
-    const ios =
-      /iPad|iPhone|iPod/.test(navigator.userAgent) &&
-      !(window as unknown as { MSStream?: unknown }).MSStream;
-    const standalone =
-      Boolean(window.matchMedia?.("(display-mode: standalone)")?.matches) ||
-      (navigator as unknown as { standalone?: boolean }).standalone === true;
-    setIsIOSWeb(ios && !standalone);
-    setIsStandalone(standalone);
+      const ios =
+        /iPad|iPhone|iPod/.test(navigator.userAgent) &&
+        !(window as unknown as { MSStream?: unknown }).MSStream;
+      const standalone =
+        Boolean(window.matchMedia?.("(display-mode: standalone)")?.matches) ||
+        (navigator as unknown as { standalone?: boolean }).standalone === true;
+      setIsIOSWeb(ios && !standalone);
 
-    if ("Notification" in window) {
-      setPermissionState(Notification.permission);
-      setHasPermission(Notification.permission === "granted");
-      if (Notification.permission === "granted") {
-        ensureWebPushSubscribed(userCode);
+      if ("Notification" in window) {
+        setHasPermission(Notification.permission === "granted");
+        if (Notification.permission === "granted") {
+          void ensureWebPushSubscribed(userCode);
+        }
       }
-    } else {
-      setPermissionState("unsupported");
-    }
+    });
   }, [userCode]);
 
   if (!mounted) return null;
@@ -59,9 +54,6 @@ export function PhoneNotificationBanner({ userCode = "E001", isEmployee = true }
     try {
       const granted = await requestPhoneNotificationPermission(userCode);
       setHasPermission(granted);
-      if ("Notification" in window) {
-        setPermissionState(Notification.permission);
-      }
       if (granted) {
         setStatusMessage(
           lang === "hi"
@@ -77,8 +69,9 @@ export function PhoneNotificationBanner({ userCode = "E001", isEmployee = true }
           );
         }
       }
-    } catch (e: any) {
-      setStatusMessage("Error: " + (e?.message || "Failed to enable notifications"));
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : "Failed to enable notifications";
+      setStatusMessage("Error: " + msg);
     } finally {
       setLoading(false);
     }
@@ -99,18 +92,16 @@ export function PhoneNotificationBanner({ userCode = "E001", isEmployee = true }
       }
 
       // 3. Dispatch backend Web Push to device
-      const res = await triggerTestPhonePush();
+      const res = await triggerTestPhonePush(isEmployee ? undefined : "ADMIN");
       setLoading(false);
       setStatusMessage(
         res.success
           ? lang === "hi"
-            ? `✓ रिंगटोन बजी और ${res.registered} फोन पर पुश भेजा गया! नोटिफिकेशन बार चेक करें या फोन लॉक करके देखें।`
-            : `✓ Ringtone played & Web Push dispatched to ${res.registered} device(s)! Check notification bar.`
-          : lang === "hi"
-          ? "✓ लोकल ट्यून बजी! बैकग्राउंड पुश सर्वर से भेजा जा रहा है।"
-          : "✓ Ringtone played locally! Push dispatched."
+            ? `✓ रिंगटोन बजी और ${res.sent ?? res.registered}/${res.registered} फोन पर पुश भेजा गया!`
+            : `✓ Ringtone played & Web Push sent to ${res.sent ?? res.registered}/${res.registered} device(s)!`
+          : res.message
       );
-    } catch (err: any) {
+    } catch {
       setLoading(false);
       setStatusMessage("Test completed locally.");
     }
@@ -188,31 +179,42 @@ export function PhoneNotificationBanner({ userCode = "E001", isEmployee = true }
   // State B: Permission Granted (Active)
   if (minimized) {
     return (
-      <div className="w-full bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 flex items-center justify-between text-xs text-emerald-800">
-        <div className="flex items-center gap-2">
-          <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-          <span className="font-bold">
-            {lang === "hi" ? "🔔 फोन नोटिफिकेशन सक्रिय है (Active)" : "🔔 Phone Notifications Active"}
-          </span>
+      <div className="w-full space-y-1.5">
+        <div className="w-full bg-emerald-50/90 border border-emerald-200 rounded-2xl px-3.5 py-2 flex items-center justify-between text-xs text-emerald-800 shadow-2xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+            <span className="font-bold truncate">
+              {lang === "hi"
+                ? "पुश अलर्ट व रिंगटोन सक्रिय"
+                : "Push Alerts & Ringtone Active"}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={loading}
+              onClick={handleTestAlert}
+              className="px-2.5 py-1 bg-white hover:bg-emerald-100 border border-emerald-300 text-emerald-800 rounded-lg font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+            >
+              <Volume2 size={12} />
+              <span>{loading ? "..." : lang === "hi" ? "टेस्ट" : "Test"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMinimized(false)}
+              className="p-1 text-emerald-600 hover:text-emerald-900 rounded cursor-pointer"
+              title="Expand"
+            >
+              <ChevronDown size={14} />
+            </button>
+          </div>
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleTestAlert}
-            className="px-2.5 py-1 bg-emerald-600 text-white rounded-lg font-bold text-[11px] hover:bg-emerald-700 flex items-center gap-1 cursor-pointer"
-          >
-            <Volume2 size={12} />
-            <span>{lang === "hi" ? "टेस्ट रिंगटोन" : "Test"}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setMinimized(false)}
-            className="p-1 text-emerald-600 hover:text-emerald-900 rounded cursor-pointer"
-            title="Expand"
-          >
-            <ChevronDown size={14} />
-          </button>
-        </div>
+        {statusMessage && (
+          <div className="px-3 py-1.5 bg-emerald-100/90 border border-emerald-300 rounded-xl text-[11px] font-semibold text-emerald-900 flex items-center gap-1.5">
+            <Sparkles size={12} className="text-emerald-700 shrink-0" />
+            <span>{statusMessage}</span>
+          </div>
+        )}
       </div>
     );
   }

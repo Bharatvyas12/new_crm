@@ -1,21 +1,20 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import {
   Bell,
-  Package,
-  CheckSquare,
-  DollarSign,
-  CalendarOff,
-  Clock,
-  AlertTriangle,
-  ChevronRight,
   X,
   Volume2,
   VolumeX,
 } from "lucide-react";
 import Link from "next/link";
-import { getCRMStore, subscribeToCRMStore, isTaskAssignedToEmployee, isShiftForToday } from "@/lib/store";
+import {
+  getCRMStore,
+  subscribeToCRMStore,
+  isTaskAssignedToEmployee,
+  isShiftForToday,
+  getInactiveStaffList,
+} from "@/lib/store";
 import { useAuth } from "@/lib/hooks/use-auth";
 import { useLanguage } from "@/lib/i18n";
 
@@ -28,7 +27,7 @@ import {
 
 export interface LiveNotificationItem {
   id: string;
-  type: "ORDER" | "TASK" | "ADVANCE" | "LEAVE" | "CORRECTION";
+  type: "ORDER" | "TASK" | "ADVANCE" | "LEAVE" | "CORRECTION" | "COMPLAINT" | "ATTENDANCE";
   title: string;
   description: string;
   time: string;
@@ -38,7 +37,7 @@ export interface LiveNotificationItem {
 
 export function NotificationCenter({ isEmployee = false }: { isEmployee?: boolean }) {
   const { user } = useAuth();
-  const { lang, t } = useLanguage();
+  const { lang } = useLanguage();
   const [isOpen, setIsOpen] = useState(false);
   const [notifications, setNotifications] = useState<LiveNotificationItem[]>([]);
   const [soundEnabled, setSoundEnabled] = useState(true);
@@ -50,12 +49,13 @@ export function NotificationCenter({ isEmployee = false }: { isEmployee?: boolea
   const rawCode = (user?.employee_id || "").trim().toUpperCase();
   const rawName = (user?.full_name || user?.name || "").trim().toLowerCase();
 
-  const playNotificationChime = () => {
+  const playNotificationChime = useCallback(() => {
     if (!soundEnabled || typeof window === "undefined") return;
     try {
-      const AudioContext = window.AudioContext || (window as any).webkitAudioContext;
-      if (!AudioContext) return;
-      const ctx = new AudioContext();
+      const AudioContextCtor =
+        window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioContextCtor) return;
+      const ctx = new AudioContextCtor();
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = "sine";
@@ -68,9 +68,9 @@ export function NotificationCenter({ isEmployee = false }: { isEmployee?: boolea
       osc.start();
       osc.stop(ctx.currentTime + 0.35);
     } catch {}
-  };
+  }, [soundEnabled]);
 
-  const computeNotifications = () => {
+  const computeNotifications = useCallback(() => {
     const store = getCRMStore();
     const items: LiveNotificationItem[] = [];
 
@@ -240,24 +240,67 @@ export function NotificationCenter({ isEmployee = false }: { isEmployee?: boolea
           link: "/admin/attendance/corrections",
         });
       }
+
+      // 6. Open Grievances / Complaints
+      const openComplaints = (store.complaints || []).filter((c) => c.status === "OPEN");
+      if (openComplaints.length > 0) {
+        items.push({
+          id: `admin-complaints-${openComplaints.length}`,
+          type: "COMPLAINT",
+          title:
+            lang === "hi"
+              ? `⚠️ ${openComplaints.length} खुली शिकायतें (Grievances)`
+              : `⚠️ ${openComplaints.length} Open Complaint(s) / Grievance`,
+          description:
+            lang === "hi"
+              ? `${openComplaints.map((c) => c.subject).slice(0, 2).join(", ")}`
+              : `Latest: ${openComplaints[0]?.subject || "Workplace grievance"}`,
+          time: "Helpdesk",
+          urgency: "HIGH",
+          link: "/admin/complaints",
+        });
+      }
+
+      // 7. Inactive On-Duty / Idle Staff Alerts (2h+ untouched)
+      const inactiveStaff = getInactiveStaffList(store);
+      if (inactiveStaff.length > 0) {
+        items.push({
+          id: `admin-inactive-${inactiveStaff.length}`,
+          type: "ATTENDANCE",
+          title:
+            lang === "hi"
+              ? `🕒 ${inactiveStaff.length} कर्मचारी 2+ घंटे से निष्क्रिय`
+              : `🕒 ${inactiveStaff.length} Staff Idle 2h+ on Duty`,
+          description:
+            lang === "hi"
+              ? `${inactiveStaff.map((s) => s.employeeName).join(", ")}`
+              : `No recent task/order updates from ${inactiveStaff.map((s) => s.employeeName).join(", ")}.`,
+          time: "Live Monitor",
+          urgency: "MEDIUM",
+          link: "/admin/attendance",
+        });
+      }
     }
 
-    // Play chime if new notifications increased
-    if (prevCount !== null && items.length > prevCount) {
-      playNotificationChime();
-    }
-    setPrevCount(items.length);
+    setPrevCount((prev) => {
+      if (prev !== null && items.length > prev) {
+        playNotificationChime();
+      }
+      return items.length;
+    });
     setNotifications(items);
-  };
+  }, [isEmployee, rawCode, rawName, lang, playNotificationChime]);
 
   useEffect(() => {
-    computeNotifications();
-    if (typeof window !== "undefined") {
-      setHasPerm(isNotificationPermissionGranted());
-    }
+    void Promise.resolve().then(() => {
+      computeNotifications();
+      if (typeof window !== "undefined") {
+        setHasPerm(isNotificationPermissionGranted());
+      }
+    });
     const unsubscribe = subscribeToCRMStore(computeNotifications);
     return () => unsubscribe();
-  }, [isEmployee, rawCode, rawName, soundEnabled]);
+  }, [computeNotifications]);
 
   const totalCount = notifications.length;
 
@@ -341,9 +384,15 @@ export function NotificationCenter({ isEmployee = false }: { isEmployee?: boolea
                   onClick={async () => {
                     setTestLoading(true);
                     playNotificationTune();
-                    const res = await triggerTestPhonePush();
+                    const res = await triggerTestPhonePush(isEmployee ? undefined : "ADMIN");
                     setTestLoading(false);
-                    setTestMessage(res.success ? (lang === "hi" ? `✓ ${res.registered} फोन पर अलर्ट भेजा गया!` : `✓ Alert Sent to ${res.registered} phone(s)! Check notification bar.`) : (lang === "hi" ? "स्थानीय अलर्ट बजाया गया।" : "Alert triggered locally."));
+                    setTestMessage(
+                      res.success
+                        ? lang === "hi"
+                          ? `✓ ${res.registered} फोन पर अलर्ट भेजा गया!`
+                          : `✓ ${res.message}`
+                        : res.message
+                    );
                     setTimeout(() => setTestMessage(null), 4000);
                   }}
                   className="w-full py-1.5 bg-white hover:bg-slate-50 border border-blue-200 text-blue-700 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer"

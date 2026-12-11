@@ -362,6 +362,35 @@ def _sanitize_orders(orders_list: list) -> list:
     return cleaned
 
 
+def _sanitize_tasks(tasks_list: list) -> list:
+    """Normalizes and caps task completion evidenceFiles (max 5 valid image URLs/data URIs)."""
+    if not isinstance(tasks_list, list):
+        return []
+    cleaned = []
+    for item in tasks_list:
+        if not isinstance(item, dict):
+            continue
+        item_copy = dict(item)
+        raw_files = item_copy.get("evidenceFiles")
+        if isinstance(raw_files, list):
+            valid_files = []
+            for f in raw_files[:5]:
+                if isinstance(f, str) and len(f) <= 600000:
+                    if f.startswith("data:image/") or f.startswith("https://") or f.startswith("http://"):
+                        valid_files.append(f)
+            if valid_files:
+                item_copy["evidenceFiles"] = valid_files
+                item_copy["evidenceFile"] = valid_files[0]
+            else:
+                item_copy.pop("evidenceFiles", None)
+        elif isinstance(item_copy.get("evidenceFile"), str) and item_copy["evidenceFile"].strip():
+            ef = item_copy["evidenceFile"].strip()
+            if ef.startswith("data:image/") or ef.startswith("https://") or ef.startswith("http://"):
+                item_copy["evidenceFiles"] = [ef]
+        cleaned.append(item_copy)
+    return cleaned
+
+
 def _save_store_to_disk():
     try:
         payload = {
@@ -1035,7 +1064,11 @@ async def get_vapid_public_key():
 async def subscribe_to_push(payload: PushSubscriptionPayload, request: Request):
     actor = await get_sync_actor(request)
     endpoint = payload.subscription.get("endpoint")
-    norm_code = actor["code"] if actor.get("role") != "ADMIN" else (str(payload.employeeCode or "ALL").strip().upper() or "ALL")
+    if actor.get("role") == "ADMIN":
+        req_code = str(payload.employeeCode or "ADMIN").strip().upper()
+        norm_code = "ALL" if req_code == "ALL" else "ADMIN"
+    else:
+        norm_code = actor["code"]
     if endpoint:
         async with _store_lock:
             _push_subscriptions[endpoint] = {
@@ -1051,25 +1084,40 @@ async def subscribe_to_push(payload: PushSubscriptionPayload, request: Request):
             except Exception:
                 pass
 
-    return {"status": "subscribed", "count": len(_push_subscriptions)}
+    return {"status": "subscribed", "employeeCode": norm_code, "count": len(_push_subscriptions)}
+
+
+class TestPushPayload(BaseModel):
+    scope: Optional[str] = None
 
 
 @router.post("/test-push")
-async def trigger_test_push(request: Request):
-    """Manually test web push to all subscribed phones with high urgency & sound."""
-    await require_sync_admin(await get_sync_actor(request))
-    loop = asyncio.get_running_loop()
-    sent = await loop.run_in_executor(
-        None,
-        broadcast_web_push,
+async def trigger_test_push(request: Request, payload: Optional[TestPushPayload] = None):
+    """Allows any authenticated Employee (own phone) or Admin (Admin or ALL) to test Web Push with high urgency & sound."""
+    actor = await get_sync_actor(request)
+    if actor.get("role") == "ADMIN":
+        req_scope = str((payload.scope if payload else None) or request.query_params.get("scope") or "ADMIN").strip().upper()
+        target_code = None if req_scope == "ALL" else "ADMIN"
+        target_url = "/admin" if target_code == "ADMIN" else "/app"
+    else:
+        target_code = actor["code"]
+        target_url = "/app"
+
+    matching_subs = [
+        1
+        for item in list(_push_subscriptions.values())
+        if isinstance(item, dict) and _target_matches_subscriber(item.get("employeeCode"), target_code)
+    ]
+    sent = await dispatch_web_push_async(
         "🔔 Workforce CRM Alert!",
         "Live test alert! Push notification & sound are fully active on this device.",
-        "/app",
-        None,
+        target_url,
+        target_code,
     )
     return {
         "status": "dispatched",
-        "registered_subscribers": len(_push_subscriptions),
+        "target": target_code or "ALL",
+        "registered_subscribers": len(matching_subs),
         "sent_count": sent,
     }
 
@@ -1086,7 +1134,7 @@ async def remind_task_endpoint(payload: TaskReminderPayload, background_tasks: B
     """Sends background Web Push reminder to employee whose task is pending/untouched."""
     await require_sync_admin(await get_sync_actor(request))
     background_tasks.add_task(
-        broadcast_web_push,
+        dispatch_web_push_async,
         f"⏰ Task Reminder: {payload.title}",
         f"Assigned to {payload.assignee}. This task is pending your review. Tap to view.",
         "/app/tasks",
@@ -1100,11 +1148,27 @@ def _target_matches_subscriber(sub_code: Optional[str], target_code: Optional[st
         return True
     norm_target = str(target_code).strip().upper()
     norm_sub = str(sub_code or "ALL").strip().upper()
-    if norm_sub == "ALL":
-        return True
     if norm_target == "ADMIN":
         return norm_sub in ("ADMIN", "ADMIN001") or norm_sub.startswith("ADMIN")
+    if norm_sub == "ALL":
+        return norm_target != "ADMIN"
     return norm_sub == norm_target
+
+
+async def dispatch_web_push_async(title: str, body: str, url: str = "/app", target_code: Optional[str] = None) -> int:
+    """Dispatches Web Push in thread pool and persists any purged 404/410 subscriptions to PostgreSQL."""
+    loop = asyncio.get_running_loop()
+    before_keys = set(_push_subscriptions.keys())
+    sent = await loop.run_in_executor(None, broadcast_web_push, title, body, url, target_code)
+    if set(_push_subscriptions.keys()) != before_keys:
+        async with _store_lock:
+            _store_cache["_push_subscriptions"] = _push_subscriptions
+            _save_store_to_disk()
+            try:
+                await save_store_to_postgres()
+            except Exception as pg_err:
+                print(f"[WebPush] Stale subscription Postgres cleanup note: {pg_err}")
+    return sent
 
 
 def broadcast_web_push(title: str, body: str, url: str = "/app", target_code: Optional[str] = None) -> int:
@@ -1803,7 +1867,9 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
         prev_corrections = list(_store_cache.get("corrections", []))
         prev_complaints = list(_store_cache.get("complaints", []))
         prev_order_map = {str(o.get("id")): o for o in prev_orders if isinstance(o, dict) and o.get("id")}
-        prev_task_ids = {str(t.get("id")) for t in prev_tasks if isinstance(t, dict) and t.get("id")}
+        prev_task_map = {str(t.get("id")): t for t in prev_tasks if isinstance(t, dict) and t.get("id")}
+        prev_task_ids = set(prev_task_map.keys())
+        prev_shifts = prev_store_snapshot["activeShifts"]
         prev_leave_map = {str(l.get("id")): l for l in prev_leaves if isinstance(l, dict) and l.get("id")}
         prev_adv_map = {str(a.get("id")): a for a in prev_advances if isinstance(a, dict) and a.get("id")}
         prev_corr_map = {str(c.get("id")): c for c in prev_corrections if isinstance(c, dict) and c.get("id")}
@@ -1836,6 +1902,7 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
             key_field="id",
             deleted_ids=payload.deleted_task_ids
         )
+        merged_tasks = _sanitize_tasks(merged_tasks)
         merged_attendance = _merge_item_lists(
             _store_cache.get("attendance", []),
             incoming.get("attendance", []),
@@ -1914,9 +1981,10 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
         await save_store_to_postgres()
         redacted_result = _redact_store_for_actor(_store_cache, actor)
 
-    # Detect newly added orders OR orders that transitioned to "Broadcasted" or direct "Claimed"
+    # Detect newly added orders OR orders that transitioned state
     new_broadcasted_orders = []
     direct_assigned_orders = []
+    admin_order_updates = []
     for ord_item in merged_orders:
         if isinstance(ord_item, dict):
             oid = str(ord_item.get("id"))
@@ -1928,6 +1996,15 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
             elif status == "Claimed" and ord_item.get("broadcastTarget") == "SPECIFIC":
                 if not prev_ord:
                     direct_assigned_orders.append(ord_item)
+            if prev_ord and prev_ord.get("status") != status and status in (
+                "Claimed",
+                "Packing",
+                "Packed",
+                "Ready",
+                "In Transit",
+                "Delivered",
+            ):
+                admin_order_updates.append(ord_item)
 
     # Trigger non-blocking BackgroundTasks Web Push for new broadcasted orders to ALL employees
     for n_ord in new_broadcasted_orders:
@@ -1935,7 +2012,7 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
         cust = n_ord.get("customerName") or "Customer"
         cnt = n_ord.get("itemsCount") or 1
         background_tasks.add_task(
-            broadcast_web_push,
+            dispatch_web_push_async,
             f"📦 New Order in Pool: {code}",
             f"{cust} • {cnt} item(s) available in shop pool. Tap to claim!",
             "/app/orders",
@@ -1947,34 +2024,133 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
         cust = d_ord.get("customerName") or "Customer"
         target_code = d_ord.get("assignedToCode")
         background_tasks.add_task(
-            broadcast_web_push,
+            dispatch_web_push_async,
             f"📦 New Order Assigned: {code}",
             f"{cust} • Assigned directly to you. Tap to view & dispatch.",
             "/app/orders",
             target_code,
         )
 
+    # Notify Admin on employee order status transitions (Claimed, Packing, Ready, In Transit, Delivered)
+    for u_ord in admin_order_updates:
+        code = u_ord.get("orderCode") or "Order"
+        new_st = u_ord.get("status") or "Updated"
+        actor_name = u_ord.get("claimedBy") or u_ord.get("driverName") or u_ord.get("assignedToName") or "Staff"
+        background_tasks.add_task(
+            dispatch_web_push_async,
+            f"📦 Order {code}: {new_st}",
+            f"Updated by {actor_name}. Tap to track fulfillment.",
+            "/admin/orders",
+            "ADMIN",
+        )
+
     # Fallback push if order count increased but not caught above
     if len(merged_orders) > len(prev_orders) and not new_broadcasted_orders and not direct_assigned_orders:
         background_tasks.add_task(
-            broadcast_web_push,
+            dispatch_web_push_async,
             "📦 New Order in Pool!",
             "A new wholesale order is available in the pool. Tap to view.",
             "/app/orders",
         )
 
-    # Tasks: detect newly created tasks and target assigned employee directly
+    # Attendance / Shift transitions: notify Admin on Check-In, Break Start/End, Check-Out
+    for s_key, sh in (merged_shifts or {}).items():
+        if not isinstance(sh, dict):
+            continue
+        sh_code = str(sh.get("employeeCode") or s_key).strip().upper()
+        _, prev_sh = _find_case_insensitive_dict_item(prev_shifts, sh_code)
+        prev_state = prev_sh.get("shiftState") if isinstance(prev_sh, dict) else None
+        prev_date = prev_sh.get("date") if isinstance(prev_sh, dict) else None
+        new_state = sh.get("shiftState")
+        new_date = sh.get("date")
+        emp_label = sh.get("employeeName") or sh_code
+        is_new_day = bool(prev_date and new_date and prev_date != new_date)
+        if not prev_sh or is_new_day or prev_state != new_state:
+            if new_state == "ACTIVE" and (not prev_sh or is_new_day or prev_state == "NOT_STARTED"):
+                dist_txt = f" ({sh.get('distanceM', 0)}m)" if sh.get("distanceM") is not None else ""
+                background_tasks.add_task(
+                    dispatch_web_push_async,
+                    f"🟢 Check-In: {emp_label}",
+                    f"Started shift at {sh.get('checkInTime', 'now')}{dist_txt}.",
+                    "/admin/attendance",
+                    "ADMIN",
+                )
+            elif prev_state == "ACTIVE" and new_state == "ON_BREAK":
+                background_tasks.add_task(
+                    dispatch_web_push_async,
+                    f"☕ Break Update: {emp_label}",
+                    "Started break. Tap to open attendance register.",
+                    "/admin/attendance",
+                    "ADMIN",
+                )
+            elif prev_state == "ON_BREAK" and new_state == "ACTIVE":
+                background_tasks.add_task(
+                    dispatch_web_push_async,
+                    f"☕ Break Update: {emp_label}",
+                    "Ended break and resumed shift.",
+                    "/admin/attendance",
+                    "ADMIN",
+                )
+            elif new_state == "COMPLETED" and prev_state != "COMPLETED":
+                hrs_txt = ""
+                try:
+                    ci_ts = int(sh.get("checkInTimestamp") or 0)
+                    co_ts = int(sh.get("checkOutTimestamp") or int(time.time() * 1000))
+                    brk_sec = int(sh.get("totalBreakSeconds") or 0)
+                    if ci_ts > 0:
+                        hrs = max(0.0, (co_ts - ci_ts) / 1000.0 - brk_sec) / 3600.0
+                        hrs_txt = f" Worked {hrs:.1f}h."
+                except Exception:
+                    hrs_txt = ""
+                background_tasks.add_task(
+                    dispatch_web_push_async,
+                    f"🏁 Check-Out: {emp_label}",
+                    f"Checked out at {sh.get('checkOutTime', 'now')}.{hrs_txt}",
+                    "/admin/attendance",
+                    "ADMIN",
+                )
+
+    # Tasks: detect new tasks (to assignee), submitted evidence (to ADMIN), and revision requests (to assignee)
     for tsk in merged_tasks:
-        if isinstance(tsk, dict) and tsk.get("id") and str(tsk.get("id")) not in prev_task_ids:
-            t_title = tsk.get("title") or "New Work Task"
-            t_code = tsk.get("assigneeCode")
+        if not isinstance(tsk, dict) or not tsk.get("id"):
+            continue
+        tid = str(tsk.get("id"))
+        t_title = tsk.get("title") or "Work Task"
+        t_code = tsk.get("assigneeCode")
+        prev_t = prev_task_map.get(tid)
+        if tid not in prev_task_ids:
             background_tasks.add_task(
-                broadcast_web_push,
+                dispatch_web_push_async,
                 f"📋 New Task Assigned: {t_title}",
                 f"Priority: {tsk.get('priority', 'Normal')} • Tap to open your tasks.",
                 "/app/tasks",
                 t_code,
             )
+            if tsk.get("status") == "Submitted":
+                background_tasks.add_task(
+                    dispatch_web_push_async,
+                    f"📋 Task Review Needed: {t_title}",
+                    f"Submitted by {tsk.get('assignee', 'Staff')} with proof. Tap to inspect.",
+                    "/admin/tasks/review",
+                    "ADMIN",
+                )
+        elif prev_t:
+            if prev_t.get("status") != "Submitted" and tsk.get("status") == "Submitted":
+                background_tasks.add_task(
+                    dispatch_web_push_async,
+                    f"📋 Task Review Needed: {t_title}",
+                    f"Submitted by {tsk.get('assignee', 'Staff')} with proof. Tap to inspect.",
+                    "/admin/tasks/review",
+                    "ADMIN",
+                )
+            elif prev_t.get("status") == "Submitted" and tsk.get("status") == "In Progress":
+                background_tasks.add_task(
+                    dispatch_web_push_async,
+                    f"🔄 Revision Requested: {t_title}",
+                    "Admin requested updates on your task proof. Tap to view notes & resubmit.",
+                    "/app/tasks",
+                    t_code,
+                )
 
     # Leaves: notify Admin on new PENDING request, or Employee on APPROVED/REJECTED
     for lv in merged_leaves:
@@ -1984,7 +2160,7 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
         prev_lv = prev_leave_map.get(lid)
         if not prev_lv and lv.get("status") == "PENDING":
             background_tasks.add_task(
-                broadcast_web_push,
+                dispatch_web_push_async,
                 f"🗓️ Leave Application: {lv.get('employeeName', 'Staff')}",
                 f"{lv.get('leaveType', 'Leave')} ({lv.get('days', 1)} day) requested. Tap to review.",
                 "/admin/leaves",
@@ -1992,7 +2168,7 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
             )
         elif prev_lv and prev_lv.get("status") == "PENDING" and lv.get("status") in ("APPROVED", "REJECTED"):
             background_tasks.add_task(
-                broadcast_web_push,
+                dispatch_web_push_async,
                 f"🗓️ Leave {lv.get('status')}: {lv.get('leaveType', 'Leave')}",
                 f"Your {lv.get('days', 1)}-day leave request has been {lv.get('status').lower()}.",
                 "/app/leaves",
@@ -2007,7 +2183,7 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
         prev_adv = prev_adv_map.get(aid)
         if not prev_adv and adv.get("status") == "Pending Approval":
             background_tasks.add_task(
-                broadcast_web_push,
+                dispatch_web_push_async,
                 f"💰 Advance Request: {adv.get('employee', 'Staff')}",
                 f"Requested ₹{adv.get('amount', 0)} advance. Tap to review.",
                 "/admin/ledger/advances",
@@ -2015,10 +2191,10 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
             )
         elif prev_adv and prev_adv.get("status") != adv.get("status") and adv.get("status") in ("Disbursed", "Rejected"):
             background_tasks.add_task(
-                broadcast_web_push,
+                dispatch_web_push_async,
                 f"💰 Advance Request {adv.get('status')}",
                 f"Your ₹{adv.get('amount', 0)} advance request is {adv.get('status')}.",
-                "/app",
+                "/app/payroll",
                 adv.get("code"),
             )
 
@@ -2030,7 +2206,7 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
         prev_corr = prev_corr_map.get(cid)
         if not prev_corr and corr.get("status") == "Pending":
             background_tasks.add_task(
-                broadcast_web_push,
+                dispatch_web_push_async,
                 f"🕒 Attendance Correction: {corr.get('employee', 'Staff')}",
                 f"Requested correction for {corr.get('date', 'shift')}. Tap to review.",
                 "/admin/attendance/corrections",
@@ -2038,14 +2214,14 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
             )
         elif prev_corr and prev_corr.get("status") == "Pending" and corr.get("status") in ("Approved", "Rejected"):
             background_tasks.add_task(
-                broadcast_web_push,
+                dispatch_web_push_async,
                 f"🕒 Attendance Correction {corr.get('status')}",
                 f"Your correction for {corr.get('date', 'shift')} has been {corr.get('status').lower()}.",
                 "/app/attendance",
                 corr.get("code"),
             )
 
-    # Complaints / Grievances: notify Admin on new ticket, or Employee on Admin response
+    # Complaints / Grievances: notify Admin on new ticket / staff reply, or Employee on Admin reply / status change
     for cp in merged_complaints:
         if not isinstance(cp, dict) or not cp.get("id"):
             continue
@@ -2053,23 +2229,33 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
         prev_cp = prev_comp_map.get(cp_id)
         if not prev_cp and cp.get("status") == "OPEN":
             background_tasks.add_task(
-                broadcast_web_push,
+                dispatch_web_push_async,
                 f"⚠️ New Grievance: {cp.get('subject', 'Workplace Issue')}",
                 f"Raised by {cp.get('raisedBy', 'Staff')}. Tap to inspect.",
                 "/admin/complaints",
                 "ADMIN",
             )
-        elif prev_cp and (
-            prev_cp.get("status") != cp.get("status")
-            or len(cp.get("comments") or []) > len(prev_cp.get("comments") or [])
-        ):
-            background_tasks.add_task(
-                broadcast_web_push,
-                f"💬 Grievance Update: {cp.get('subject', 'Ticket')}",
-                f"Management updated status to {cp.get('status', 'Updated')}. Tap to view.",
-                "/app/complaints",
-                cp.get("employeeCode"),
-            )
+        elif prev_cp:
+            prev_cmts = prev_cp.get("comments") or []
+            cur_cmts = cp.get("comments") or []
+            has_new_comment = len(cur_cmts) > len(prev_cmts)
+            last_cmt = cur_cmts[-1] if (has_new_comment and isinstance(cur_cmts[-1], dict)) else None
+            if last_cmt and str(last_cmt.get("role") or "").upper() != "ADMIN":
+                background_tasks.add_task(
+                    dispatch_web_push_async,
+                    f"⚠️ Grievance Reply: {cp.get('subject', 'Ticket')}",
+                    f"Reply from {last_cmt.get('author', cp.get('raisedBy', 'Staff'))}. Tap to view.",
+                    "/admin/complaints",
+                    "ADMIN",
+                )
+            elif prev_cp.get("status") != cp.get("status") or has_new_comment:
+                background_tasks.add_task(
+                    dispatch_web_push_async,
+                    f"💬 Grievance Update: {cp.get('subject', 'Ticket')}",
+                    f"Management updated status to {cp.get('status', 'Updated')}. Tap to view.",
+                    "/app/complaints",
+                    cp.get("employeeCode"),
+                )
     
     return {
         "status": "ok",

@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { Plus, Search, CheckSquare, FileText, X, Clock, User, AlertCircle, CheckCircle2, Bell, Radio } from "lucide-react";
+import { Plus, Search, CheckSquare, FileText, X, Clock, User, AlertCircle, CheckCircle2, Bell, Radio, ChevronLeft, ChevronRight } from "lucide-react";
 
 import {
   getCRMStore,
@@ -15,6 +15,13 @@ import {
   EmployeeItem,
 } from "@/lib/store";
 import { pushStoreToCloud } from "@/lib/syncEngine";
+
+const getTaskPhotos = (t: TaskItem): string[] => {
+  if (Array.isArray(t.evidenceFiles) && t.evidenceFiles.length > 0) {
+    return t.evidenceFiles.filter((f) => typeof f === "string" && f.trim().length > 0);
+  }
+  return t.evidenceFile ? [t.evidenceFile] : [];
+};
 
 export default function TasksPage() {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
@@ -30,6 +37,8 @@ export default function TasksPage() {
 
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [selectedTask, setSelectedTask] = useState<TaskItem | null>(null);
+  const [lightboxPhotos, setLightboxPhotos] = useState<string[]>([]);
+  const [lightboxIndex, setLightboxIndex] = useState(0);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [filterOnlyPresent, setFilterOnlyPresent] = useState(true);
 
@@ -552,21 +561,47 @@ export default function TasksPage() {
                   <p className="text-blue-700"><strong>Submitted Evidence:</strong> {selectedTask.evidenceNote}</p>
                 </div>
               )}
-              {selectedTask.evidenceFile && (
-                <div className="pt-2 border-t border-slate-200">
-                  <p className="font-semibold text-slate-700 mb-1">Attached Photo Proof:</p>
-                  {selectedTask.evidenceFile.startsWith("data:image") || selectedTask.evidenceFile.startsWith("http") ? (
-                    /* eslint-disable-next-line @next/next/no-img-element */
-                    <img
-                      src={selectedTask.evidenceFile}
-                      alt="Task Evidence"
-                      className="max-h-48 w-auto rounded-lg border border-slate-300 shadow-xs"
-                    />
-                  ) : (
-                    <span className="text-slate-600">{selectedTask.evidenceFile}</span>
-                  )}
-                </div>
-              )}
+              {(() => {
+                const photos = getTaskPhotos(selectedTask);
+                if (photos.length === 0) return null;
+                const imageUrls = photos.filter(
+                  (p) => p.startsWith("data:image") || p.startsWith("http")
+                );
+                return (
+                  <div className="pt-2 border-t border-slate-200 space-y-2">
+                    <p className="font-semibold text-slate-700">
+                      Attached Photo Proof ({photos.length}):
+                    </p>
+                    {imageUrls.length > 0 ? (
+                      <div className="grid grid-cols-3 gap-2">
+                        {imageUrls.map((src, idx) => (
+                          <button
+                            key={idx}
+                            type="button"
+                            onClick={() => {
+                              setLightboxPhotos(imageUrls);
+                              setLightboxIndex(idx);
+                            }}
+                            className="relative overflow-hidden rounded-lg border border-slate-300 hover:border-blue-500 shadow-xs aspect-video bg-slate-100 cursor-pointer"
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src={src}
+                              alt={`Task Evidence ${idx + 1}`}
+                              className="h-full w-full object-cover"
+                            />
+                            <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/65 text-white text-[9px] font-mono">
+                              {idx + 1}/{imageUrls.length}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-slate-600">{photos.join(", ")}</span>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="flex items-center justify-between pt-3 border-t border-slate-100">
@@ -581,6 +616,7 @@ export default function TasksPage() {
                   <button
                     onClick={() => {
                       updateTaskStatusInStore(selectedTask.id, "Completed");
+                      void pushStoreToCloud(getCRMStore());
                       setSelectedTask({ ...selectedTask, status: "Completed" });
                     }}
                     className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-semibold"
@@ -592,6 +628,7 @@ export default function TasksPage() {
                   <button
                     onClick={() => {
                       updateTaskStatusInStore(selectedTask.id, "Completed");
+                      void pushStoreToCloud(getCRMStore());
                       setSelectedTask({ ...selectedTask, status: "Completed" });
                     }}
                     className="px-4 py-2 bg-[#1a73e8] hover:bg-blue-700 text-white rounded-xl text-xs font-semibold"
@@ -600,6 +637,62 @@ export default function TasksPage() {
                   </button>
                 )}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Multi-Image Evidence Lightbox Carousel */}
+      {lightboxPhotos.length > 0 && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setLightboxPhotos([])}
+        >
+          <div
+            className="relative max-w-3xl w-full bg-slate-900 rounded-2xl overflow-hidden shadow-2xl border border-slate-800"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-3 bg-slate-900/90 flex items-center justify-between border-b border-slate-800">
+              <span className="text-xs font-semibold text-slate-300">
+                Task Photo Proof ({lightboxIndex + 1} / {lightboxPhotos.length})
+              </span>
+              <button
+                type="button"
+                onClick={() => setLightboxPhotos([])}
+                className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold rounded-lg cursor-pointer"
+              >
+                Close ✕
+              </button>
+            </div>
+            <div className="relative p-3 flex items-center justify-center max-h-[75vh] overflow-auto bg-black/50">
+              {lightboxPhotos.length > 1 && (
+                <button
+                  type="button"
+                  aria-label="Previous photo"
+                  onClick={() =>
+                    setLightboxIndex((i) => (i - 1 + lightboxPhotos.length) % lightboxPhotos.length)
+                  }
+                  className="absolute left-3 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-slate-900/80 hover:bg-slate-800 text-white flex items-center justify-center border border-slate-700 cursor-pointer"
+                >
+                  <ChevronLeft size={20} />
+                </button>
+              )}
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={lightboxPhotos[lightboxIndex]}
+                alt={`Evidence ${lightboxIndex + 1}`}
+                className="max-h-[68vh] w-auto max-w-full rounded-lg object-contain"
+              />
+              {lightboxPhotos.length > 1 && (
+                <button
+                  type="button"
+                  aria-label="Next photo"
+                  onClick={() => setLightboxIndex((i) => (i + 1) % lightboxPhotos.length)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-slate-900/80 hover:bg-slate-800 text-white flex items-center justify-center border border-slate-700 cursor-pointer"
+                >
+                  <ChevronRight size={20} />
+                </button>
+              )}
             </div>
           </div>
         </div>

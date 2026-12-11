@@ -6,11 +6,14 @@ import {
   isTaskAssignedToEmployee,
   isOrderAssignedToEmployee,
   cancelLeaveInStore,
+  submitTaskEvidenceInStore,
   TaskItem,
   OrderItem,
 } from "@/lib/store";
 import EmployeeComplaintsPage from "@/app/app/complaints/page";
 import EmployeeHomePage from "@/app/app/page";
+import EmployeeTasksPage from "@/app/app/tasks/page";
+import { NotificationCenter } from "@/components/NotificationCenter";
 
 const mockChangePassword = vi.fn();
 
@@ -312,6 +315,140 @@ describe("Employee Panel Security, Logic & UX Suite", () => {
 
     await waitFor(() => {
       expect(screen.getByText(/current password is incorrect/i)).toBeInTheDocument();
+    });
+  });
+
+  it("caps multi-image task evidence at 5 photos and syncs backward-compatible evidenceFile", () => {
+    localStorage.setItem(
+      "wcrm_unified_store_v5",
+      JSON.stringify({
+        employees: [{ id: "2", code: "E001", name: "Raj", department: "Operations" }],
+        tasks: [
+          {
+            id: "task-multi-1",
+            title: "Restock Bay 2",
+            description: "Count TMT bars",
+            assignee: "Raj",
+            assigneeCode: "E001",
+            due: "Today",
+            priority: "High",
+            status: "In Progress",
+            created: "Dec 03, 2026",
+          },
+        ],
+      })
+    );
+
+    const sevenImages = Array.from({ length: 7 }, (_, i) => `data:image/jpeg;base64,img_${i + 1}`);
+    const saved = submitTaskEvidenceInStore("task-multi-1", "Verified 5 bays", sevenImages);
+    expect(saved).toBe(true);
+
+    const updated = JSON.parse(localStorage.getItem("wcrm_unified_store_v5") || "{}");
+    const updatedTask = updated.tasks.find((t: TaskItem) => t.id === "task-multi-1");
+    expect(updatedTask.status).toBe("Submitted");
+    expect(updatedTask.evidenceFiles).toHaveLength(5);
+    expect(updatedTask.evidenceFile).toBe("data:image/jpeg;base64,img_1");
+    expect(updatedTask.evidenceFiles[4]).toBe("data:image/jpeg;base64,img_5");
+  });
+
+  it("renders separate Camera & multi-select Gallery proof inputs and Admin revision banner on Tasks page", async () => {
+    localStorage.setItem(
+      "wcrm_unified_store_v5",
+      JSON.stringify({
+        employees: [{ id: "2", code: "E001", name: "Raj", department: "Operations" }],
+        tasks: [
+          {
+            id: "task-rev-1",
+            title: "Inspect Cement Stock",
+            description: "Upload clear stack photos",
+            evidenceNote: "[REJECTED: Photo was blurry]",
+            assignee: "Raj",
+            assigneeCode: "E001",
+            due: "Today",
+            priority: "Urgent",
+            status: "In Progress",
+            created: "Dec 03, 2026",
+          },
+        ],
+      })
+    );
+
+    const { container } = render(<EmployeeTasksPage />);
+
+    expect(await screen.findByText("Inspect Cement Stock")).toBeInTheDocument();
+    expect(screen.getByText(/revision requested by admin/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^pending \(1\)$/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /submit task proof/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/camera photo/i)).toBeInTheDocument();
+      expect(screen.getByText(/gallery \(multiple\)/i)).toBeInTheDocument();
+    });
+
+    const cameraInput = container.querySelector('input[type="file"][capture="environment"]');
+    const galleryInput = container.querySelector('input[type="file"][multiple]:not([capture])');
+    expect(cameraInput).toBeInTheDocument();
+    expect(galleryInput).toBeInTheDocument();
+  });
+
+  it("surfaces OPEN Complaints and Inactive Staff alerts in Admin NotificationCenter", async () => {
+    const todayDate = new Date().toLocaleDateString("en-US", {
+      month: "short",
+      day: "2-digit",
+      year: "numeric",
+    });
+    const staleTimestamp = Date.now() - 3 * 60 * 60 * 1000;
+
+    localStorage.setItem(
+      "wcrm_unified_store_v5",
+      JSON.stringify({
+        employees: [{ id: "2", code: "E001", name: "Raj", department: "Operations" }],
+        activeShifts: {
+          E001: {
+            employeeCode: "E001",
+            employeeName: "Raj",
+            department: "Operations",
+            date: todayDate,
+            shiftState: "ACTIVE",
+            checkInTime: "09:00 AM",
+            checkInTimestamp: staleTimestamp,
+            lastActivityTimestamp: staleTimestamp,
+            breakSeconds: 0,
+          },
+        },
+        complaints: [
+          {
+            id: "comp-1",
+            category: "Equipment & Tools",
+            priority: "HIGH",
+            visibility: "EMPLOYEE_PRIVATE",
+            status: "OPEN",
+            subject: "Forklift Battery Fault",
+            description: "Not charging",
+            raisedBy: "Raj",
+            employeeCode: "E001",
+            department: "Operations",
+            createdAt: "Dec 03, 2026",
+            comments: [],
+          },
+        ],
+        orders: [],
+        tasks: [],
+        leaves: [],
+        advances: [],
+        corrections: [],
+      })
+    );
+
+    render(<NotificationCenter isEmployee={false} />);
+
+    const bellBtn = await screen.findByRole("button", { name: /notifications & live reminders/i });
+    fireEvent.click(bellBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText(/1 open complaint\(s\)/i)).toBeInTheDocument();
+      expect(screen.getByText(/1 staff idle 2h\+ on duty/i)).toBeInTheDocument();
     });
   });
 });

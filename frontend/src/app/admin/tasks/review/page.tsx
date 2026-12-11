@@ -2,8 +2,25 @@
 
 import React, { useState, useEffect } from "react";
 import Link from "next/link";
-import { FileText, CheckCircle2, XCircle, Clock, Image as ImageIcon, ArrowLeft, Check, AlertCircle } from "lucide-react";
+import {
+  CheckCircle2,
+  Clock,
+  Image as ImageIcon,
+  ArrowLeft,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  X,
+} from "lucide-react";
 import { getCRMStore, reviewTaskInStore, subscribeToCRMStore, TaskItem } from "@/lib/store";
+import { pushStoreToCloud } from "@/lib/syncEngine";
+
+const getTaskPhotos = (t: TaskItem): string[] => {
+  if (Array.isArray(t.evidenceFiles) && t.evidenceFiles.length > 0) {
+    return t.evidenceFiles.filter((f) => typeof f === "string" && f.trim().length > 0);
+  }
+  return t.evidenceFile ? [t.evidenceFile] : [];
+};
 
 export default function ReviewQueuePage() {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
@@ -26,8 +43,9 @@ export default function ReviewQueuePage() {
 
   const submissions = tasks.filter((t) => t.status === "Submitted");
 
-  const handleReview = (id: string, action: "Approved" | "Rejected") => {
+  const handleReview = async (id: string, action: "Approved" | "Rejected") => {
     reviewTaskInStore(id, action);
+    await pushStoreToCloud(getCRMStore());
     if (action === "Approved") {
       showToast("✓ Task verified, approved, and marked as Completed!");
     } else {
@@ -35,7 +53,8 @@ export default function ReviewQueuePage() {
     }
   };
 
-  const [previewImage, setPreviewImage] = useState<string | null>(null);
+  const [lightboxPhotos, setLightboxPhotos] = useState<string[]>([]);
+  const [lightboxIndex, setLightboxIndex] = useState(0);
 
   return (
     <div className="space-y-6">
@@ -47,32 +66,57 @@ export default function ReviewQueuePage() {
         </div>
       )}
 
-      {/* Image Lightbox Modal */}
-      {previewImage && (
+      {/* Multi-Image Lightbox Carousel Modal */}
+      {lightboxPhotos.length > 0 && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setPreviewImage(null)}
+          className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setLightboxPhotos([])}
         >
           <div
             className="relative max-w-3xl w-full bg-slate-900 rounded-2xl overflow-hidden shadow-2xl border border-slate-800"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="p-3 bg-slate-900/90 flex items-center justify-between border-b border-slate-800">
-              <span className="text-xs font-semibold text-slate-300">Task Completion Photo Proof</span>
+              <span className="text-xs font-semibold text-slate-300">
+                Task Completion Photo Proof ({lightboxIndex + 1} / {lightboxPhotos.length})
+              </span>
               <button
-                onClick={() => setPreviewImage(null)}
-                className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold rounded-lg transition-colors"
+                type="button"
+                onClick={() => setLightboxPhotos([])}
+                className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold rounded-lg transition-colors flex items-center gap-1 cursor-pointer"
               >
-                Close ✕
+                <X size={14} /> Close
               </button>
             </div>
-            <div className="p-2 flex items-center justify-center max-h-[75vh] overflow-auto bg-black/40">
+            <div className="relative p-3 flex items-center justify-center max-h-[75vh] overflow-auto bg-black/50">
+              {lightboxPhotos.length > 1 && (
+                <button
+                  type="button"
+                  aria-label="Previous photo"
+                  onClick={() =>
+                    setLightboxIndex((i) => (i - 1 + lightboxPhotos.length) % lightboxPhotos.length)
+                  }
+                  className="absolute left-3 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-slate-900/80 hover:bg-slate-800 text-white flex items-center justify-center border border-slate-700 shadow-lg cursor-pointer"
+                >
+                  <ChevronLeft size={20} />
+                </button>
+              )}
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
-                src={previewImage}
-                alt="Enlarged evidence"
-                className="max-h-[70vh] w-auto max-w-full rounded-lg object-contain shadow-md"
+                src={lightboxPhotos[lightboxIndex]}
+                alt={`Evidence photo ${lightboxIndex + 1}`}
+                className="max-h-[68vh] w-auto max-w-full rounded-lg object-contain shadow-md"
               />
+              {lightboxPhotos.length > 1 && (
+                <button
+                  type="button"
+                  aria-label="Next photo"
+                  onClick={() => setLightboxIndex((i) => (i + 1) % lightboxPhotos.length)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-slate-900/80 hover:bg-slate-800 text-white flex items-center justify-center border border-slate-700 shadow-lg cursor-pointer"
+                >
+                  <ChevronRight size={20} />
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -139,37 +183,51 @@ export default function ReviewQueuePage() {
 
               <div className="bg-slate-50 p-3.5 rounded-xl text-xs space-y-3 text-slate-700 border border-slate-200">
                 <p><strong>Assignee Evidence Note:</strong> {sub.evidenceNote || "Task completed and verified on-site."}</p>
-                {sub.evidenceFile && (
-                  <div>
-                    {sub.evidenceFile.startsWith("data:image") || sub.evidenceFile.startsWith("http") ? (
-                      <div className="space-y-1.5 pt-1">
-                        <div className="flex items-center gap-1.5 text-slate-600 text-[11px] font-bold">
-                          <ImageIcon size={13} className="text-blue-600" />
-                          <span>Submitted Photo Proof (Click to inspect):</span>
-                        </div>
-                        <div
-                          onClick={() => setPreviewImage(sub.evidenceFile!)}
-                          className="group relative inline-block cursor-pointer overflow-hidden rounded-xl border-2 border-blue-400 hover:border-blue-600 shadow-xs transition-all"
-                        >
-                          {/* eslint-disable-next-line @next/next/no-img-element */}
-                          <img
-                            src={sub.evidenceFile}
-                            alt="Submitted evidence"
-                            className="h-28 w-44 object-cover group-hover:scale-105 transition-transform duration-200"
-                          />
-                          <div className="absolute inset-0 bg-blue-900/30 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white text-xs font-bold gap-1">
-                            <span>🔍 Enlarge Photo</span>
-                          </div>
-                        </div>
+                {(() => {
+                  const photos = getTaskPhotos(sub);
+                  if (photos.length === 0) return null;
+                  const imageUrls = photos.filter((p) => p.startsWith("data:image") || p.startsWith("http"));
+                  return (
+                    <div className="space-y-2 pt-1">
+                      <div className="flex items-center gap-1.5 text-slate-600 text-[11px] font-bold">
+                        <ImageIcon size={13} className="text-blue-600" />
+                        <span>
+                          {photos.length} Photo{photos.length > 1 ? "s" : ""} Submitted (Click to inspect):
+                        </span>
                       </div>
-                    ) : (
-                      <div className="flex items-center gap-2 text-blue-600 bg-white border border-slate-200 p-2 rounded-lg font-medium">
-                        <ImageIcon size={14} />
-                        <span>Evidence attachment: {sub.evidenceFile}</span>
-                      </div>
-                    )}
-                  </div>
-                )}
+                      {imageUrls.length > 0 ? (
+                        <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
+                          {imageUrls.map((src, idx) => (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => {
+                                setLightboxPhotos(imageUrls);
+                                setLightboxIndex(idx);
+                              }}
+                              className="group relative overflow-hidden rounded-xl border-2 border-blue-300 hover:border-blue-600 shadow-xs transition-all cursor-pointer aspect-video bg-slate-100"
+                            >
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img
+                                src={src}
+                                alt={`Submitted evidence ${idx + 1}`}
+                                className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-200"
+                              />
+                              <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/65 text-white text-[10px] font-mono font-bold">
+                                {idx + 1}/{imageUrls.length}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-2 text-blue-600 bg-white border border-slate-200 p-2 rounded-lg font-medium">
+                          <ImageIcon size={14} />
+                          <span>Evidence attachment: {photos.join(", ")}</span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">

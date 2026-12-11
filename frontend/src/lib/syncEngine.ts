@@ -571,62 +571,227 @@ export const pullStoreFromCloud = async (force: boolean = false): Promise<CRMSto
         // Save safely merged store to local storage
         localStorage.setItem(STORAGE_KEY, JSON.stringify(payload.data));
 
-        // Detect if new orders or tasks arrived and trigger system notification with tune
+        // Detect updates across Orders, Tasks, Shifts, Leaves, Advances, Corrections & Complaints
         if (prevStore) {
           const currentOrders = payload.data.orders || [];
           const prevOrders = prevStore.orders || [];
           const currentTasks = payload.data.tasks || [];
           const prevTasks = prevStore.tasks || [];
 
-          const prevOrderIds = new Set(prevOrders.map((o: any) => o.id));
-          const newOrders = currentOrders.filter((o: any) => o && o.id && !prevOrderIds.has(o.id));
-          const newBroadcasted = newOrders.filter((o: any) => o.status === "Broadcasted");
-
-          if (newBroadcasted.length > 0) {
-            const top = newBroadcasted[0];
+          const fireForegroundAlert = (title: string, body: string, url: string) => {
             playNotificationTune();
-            sendSystemPhoneNotification(
-              `📦 New Order in Pool: ${top.orderCode || "ORD"}`,
-              `🚨 ${top.customerName || "Customer"} (${top.itemsCount || 1} items) ready in shop pool. Tap to claim!`,
-              "/app/orders"
-            );
-          } else if (newOrders.length > 0) {
-            playNotificationTune();
-            sendSystemPhoneNotification(
-              "📦 New Order in Store!",
-              `🚨 ${newOrders.length} new dispatch order(s) available. Tap to view.`,
-              "/app/orders"
-            );
-          } else {
-            // Strictly notify ONLY if newly arrived task is assigned to this device's logged-in employee
+            sendSystemPhoneNotification(title, body, url);
             try {
-              const rawAuth = localStorage.getItem("wcrm_user") || localStorage.getItem("wcrm_auth_user");
-              if (rawAuth) {
-                const userObj = JSON.parse(rawAuth);
-                const myCode = (userObj?.employee_id || userObj?.id || "").trim().toUpperCase();
-                const myName = (userObj?.full_name || userObj?.name || "").trim().toLowerCase();
-                if (myCode || myName) {
-                  const prevTaskIds = new Set((prevTasks || []).map((t: any) => t.id));
-                  const myNewlyAssignedTasks = (currentTasks || []).filter((t: any) => {
-                    if (!t || !t.id || prevTaskIds.has(t.id)) return false;
-                    const tCode = (t.assigneeCode || "").trim().toUpperCase();
-                    const tName = (t.assignee || "").trim().toLowerCase();
-                    if (myCode && tCode && tCode === myCode) return true;
-                    if (myName && tName && tName === myName) return true;
-                    return false;
-                  });
-
-                  if (myNewlyAssignedTasks.length > 0) {
-                    playNotificationTune();
-                    sendSystemPhoneNotification(
-                      "📋 New Task Assigned to You!",
-                      `⏰ ${myNewlyAssignedTasks[0]?.title || "Task"} has been assigned to you. Tap to review.`,
-                      "/app/tasks"
-                    );
-                  }
-                }
-              }
+              window.dispatchEvent(new CustomEvent("wcrm_live_toast", { detail: { title, body, url } }));
             } catch {}
+          };
+
+          let userObj: { employee_id?: string; id?: string; full_name?: string; name?: string; role?: string } | null = null;
+          try {
+            const rawAuth = localStorage.getItem("wcrm_user");
+            if (rawAuth) userObj = JSON.parse(rawAuth);
+          } catch {}
+
+          const role = (userObj?.role || "").trim().toUpperCase();
+          const myCode = (userObj?.employee_id || userObj?.id || "").trim().toUpperCase();
+          const myName = (userObj?.full_name || userObj?.name || "").trim().toLowerCase();
+
+          if (role === "ADMIN") {
+            const prevOrdMap = new Map(prevOrders.map((o: any) => [o?.id, o]));
+            const prevTaskMap = new Map(prevTasks.map((t: any) => [t?.id, t]));
+            const prevLeaveIds = new Set((prevStore.leaves || []).map((l: any) => l?.id));
+            const prevAdvIds = new Set((prevStore.advances || []).map((a: any) => a?.id));
+            const prevCorrIds = new Set((prevStore.corrections || []).map((c: any) => c?.id));
+            const prevCompMap = new Map((prevStore.complaints || []).map((c: any) => [c?.id, c]));
+
+            const newSubmittedTask = (currentTasks || []).find((t: any) => {
+              if (!t || !t.id || t.status !== "Submitted") return false;
+              const prevT: any = prevTaskMap.get(t.id);
+              return !prevT || prevT.status !== "Submitted";
+            });
+            const newOrderUpdate = (currentOrders || []).find((o: any) => {
+              if (!o || !o.id) return false;
+              const prevO: any = prevOrdMap.get(o.id);
+              return prevO && prevO.status !== o.status;
+            });
+            const newPendingLeave = (payload.data.leaves || []).find(
+              (l: any) => l && l.id && !prevLeaveIds.has(l.id) && l.status === "PENDING"
+            );
+            const newPendingAdv = (payload.data.advances || []).find(
+              (a: any) => a && a.id && !prevAdvIds.has(a.id) && a.status === "Pending Approval"
+            );
+            const newPendingCorr = (payload.data.corrections || []).find(
+              (c: any) => c && c.id && !prevCorrIds.has(c.id) && c.status === "Pending"
+            );
+            const newComplaintActivity = (payload.data.complaints || []).find((c: any) => {
+              if (!c || !c.id) return false;
+              const prevC: any = prevCompMap.get(c.id);
+              if (!prevC) return c.status === "OPEN";
+              const prevLen = (prevC.comments || []).length;
+              const curCmts = c.comments || [];
+              if (curCmts.length > prevLen) {
+                const lastC = curCmts[curCmts.length - 1];
+                return String(lastC?.role || "").toUpperCase() !== "ADMIN";
+              }
+              return false;
+            });
+            const prevShiftsObj = prevStore.activeShifts || {};
+            const curShiftsObj = payload.data.activeShifts || {};
+            const changedShiftKey = Object.keys(curShiftsObj).find((k) => {
+              const curS = curShiftsObj[k];
+              const prevS = prevShiftsObj[k];
+              if (!curS) return false;
+              if (!prevS) return curS.shiftState === "ACTIVE";
+              return prevS.shiftState !== curS.shiftState || prevS.date !== curS.date;
+            });
+
+            if (newSubmittedTask) {
+              fireForegroundAlert(
+                `📋 Task Review Needed: ${newSubmittedTask.title || "Task"}`,
+                `Submitted by ${newSubmittedTask.assignee || "Staff"} with proof.`,
+                "/admin/tasks/review"
+              );
+            } else if (newPendingLeave) {
+              fireForegroundAlert(
+                `🗓️ Leave Application: ${newPendingLeave.employeeName || "Staff"}`,
+                `${newPendingLeave.leaveType || "Leave"} (${newPendingLeave.days || 1}d) pending review.`,
+                "/admin/leaves"
+              );
+            } else if (newPendingAdv) {
+              fireForegroundAlert(
+                `💰 Advance Request: ${newPendingAdv.employee || "Staff"}`,
+                `Requested ₹${newPendingAdv.amount || 0} advance.`,
+                "/admin/ledger/advances"
+              );
+            } else if (newPendingCorr) {
+              fireForegroundAlert(
+                `🕒 Correction Request: ${newPendingCorr.employee || "Staff"}`,
+                `Submitted for ${newPendingCorr.date || "shift"}.`,
+                "/admin/attendance/corrections"
+              );
+            } else if (newComplaintActivity) {
+              fireForegroundAlert(
+                `⚠️ Grievance Update: ${newComplaintActivity.subject || "Issue"}`,
+                `Activity from ${newComplaintActivity.raisedBy || "Staff"}.`,
+                "/admin/complaints"
+              );
+            } else if (newOrderUpdate) {
+              fireForegroundAlert(
+                `📦 Order ${newOrderUpdate.orderCode || "ORD"}: ${newOrderUpdate.status}`,
+                `Updated by ${newOrderUpdate.claimedBy || newOrderUpdate.driverName || "Staff"}.`,
+                "/admin/orders"
+              );
+            } else if (changedShiftKey) {
+              const sh = curShiftsObj[changedShiftKey];
+              const label =
+                sh.shiftState === "COMPLETED"
+                  ? "🏁 Check-Out"
+                  : sh.shiftState === "ON_BREAK"
+                  ? "☕ Break Started"
+                  : "🟢 Shift Active";
+              fireForegroundAlert(
+                `${label}: ${sh.employeeName || changedShiftKey}`,
+                `Status updated (${sh.checkOutTime || sh.checkInTime || "now"}).`,
+                "/admin/attendance"
+              );
+            }
+          } else {
+            const prevOrderIds = new Set(prevOrders.map((o: any) => o.id));
+            const newOrders = currentOrders.filter((o: any) => o && o.id && !prevOrderIds.has(o.id));
+            const newBroadcasted = newOrders.filter((o: any) => o.status === "Broadcasted");
+
+            const prevTaskMap = new Map(prevTasks.map((t: any) => [t?.id, t]));
+            const matchesMe = (code?: string, name?: string) => {
+              const c = (code || "").trim().toUpperCase();
+              const n = (name || "").trim().toLowerCase();
+              return Boolean((myCode && c === myCode) || (!myCode && myName && n === myName));
+            };
+
+            const myNewlyAssignedTask = (currentTasks || []).find((t: any) => {
+              if (!t || !t.id || prevTaskMap.has(t.id)) return false;
+              const tName = (t.assignee || "").trim().toLowerCase();
+              return matchesMe(t.assigneeCode, t.assignee) || tName === "all" || tName === "all employees";
+            });
+            const myRevisionTask = (currentTasks || []).find((t: any) => {
+              if (!t || !t.id || t.status !== "In Progress") return false;
+              const prevT: any = prevTaskMap.get(t.id);
+              return prevT?.status === "Submitted" && matchesMe(t.assigneeCode, t.assignee);
+            });
+            const myLeaveDecision = (payload.data.leaves || []).find((l: any) => {
+              if (!l || !l.id || !matchesMe(l.employeeCode, l.employeeName)) return false;
+              const prevL = (prevStore.leaves || []).find((x: any) => x?.id === l.id);
+              return prevL?.status === "PENDING" && (l.status === "APPROVED" || l.status === "REJECTED");
+            });
+            const myAdvDecision = (payload.data.advances || []).find((a: any) => {
+              if (!a || !a.id || !matchesMe(a.code, a.employee)) return false;
+              const prevA = (prevStore.advances || []).find((x: any) => x?.id === a.id);
+              return prevA && prevA.status !== a.status && (a.status === "Disbursed" || a.status === "Rejected");
+            });
+            const myCorrDecision = (payload.data.corrections || []).find((c: any) => {
+              if (!c || !c.id || !matchesMe(c.code, c.employee)) return false;
+              const prevC = (prevStore.corrections || []).find((x: any) => x?.id === c.id);
+              return prevC?.status === "Pending" && (c.status === "Approved" || c.status === "Rejected");
+            });
+            const myCompUpdate = (payload.data.complaints || []).find((c: any) => {
+              if (!c || !c.id || !matchesMe(c.employeeCode, c.raisedBy)) return false;
+              const prevC = (prevStore.complaints || []).find((x: any) => x?.id === c.id);
+              if (!prevC) return false;
+              const prevLen = (prevC.comments || []).length;
+              const curCmts = c.comments || [];
+              const lastC = curCmts.length > prevLen ? curCmts[curCmts.length - 1] : null;
+              return prevC.status !== c.status || (lastC && String(lastC.role || "").toUpperCase() === "ADMIN");
+            });
+
+            if (newBroadcasted.length > 0) {
+              const top = newBroadcasted[0];
+              fireForegroundAlert(
+                `📦 New Order in Pool: ${top.orderCode || "ORD"}`,
+                `🚨 ${top.customerName || "Customer"} (${top.itemsCount || 1} items) ready in shop pool. Tap to claim!`,
+                "/app/orders"
+              );
+            } else if (newOrders.length > 0) {
+              fireForegroundAlert(
+                "📦 New Order in Store!",
+                `🚨 ${newOrders.length} new dispatch order(s) available. Tap to view.`,
+                "/app/orders"
+              );
+            } else if (myNewlyAssignedTask) {
+              fireForegroundAlert(
+                "📋 New Task Assigned to You!",
+                `⏰ ${myNewlyAssignedTask.title || "Task"} has been assigned to you. Tap to review.`,
+                "/app/tasks"
+              );
+            } else if (myRevisionTask) {
+              fireForegroundAlert(
+                `🔄 Task Revision Requested: ${myRevisionTask.title || "Task"}`,
+                "Management asked for updates on your submitted proof. Tap to inspect.",
+                "/app/tasks"
+              );
+            } else if (myLeaveDecision) {
+              fireForegroundAlert(
+                `🗓️ Leave ${myLeaveDecision.status}`,
+                `Your ${myLeaveDecision.leaveType || "leave"} request was ${String(myLeaveDecision.status).toLowerCase()}.`,
+                "/app/leaves"
+              );
+            } else if (myAdvDecision) {
+              fireForegroundAlert(
+                `💰 Advance ${myAdvDecision.status}`,
+                `Your ₹${myAdvDecision.amount || 0} advance request is ${myAdvDecision.status}.`,
+                "/app/payroll"
+              );
+            } else if (myCorrDecision) {
+              fireForegroundAlert(
+                `🕒 Time Correction ${myCorrDecision.status}`,
+                `Your request for ${myCorrDecision.date || "shift"} was ${String(myCorrDecision.status).toLowerCase()}.`,
+                "/app/attendance"
+              );
+            } else if (myCompUpdate) {
+              fireForegroundAlert(
+                `💬 Grievance Update: ${myCompUpdate.subject || "Ticket"}`,
+                `Management replied or updated status to ${myCompUpdate.status}.`,
+                "/app/complaints"
+              );
+            }
           }
         }
 
