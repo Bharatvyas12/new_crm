@@ -885,9 +885,23 @@ export const getDeletedOrderIds = (): Set<string> => {
   return new Set();
 };
 
+let _cachedStoreRaw: string | null = null;
+let _cachedDeletedRaw: string | null = null;
+let _cachedDayKey: string | null = null;
+let _cachedStoreResult: CRMStoreData | null = null;
+let _legacyKeysCleaned = false;
+
+export const invalidateCRMStoreCache = () => {
+  _cachedStoreRaw = null;
+  _cachedDeletedRaw = null;
+  _cachedDayKey = null;
+  _cachedStoreResult = null;
+};
+
 export const addDeletedOrderId = (orderId: string) => {
   if (typeof window === "undefined" || !orderId) return;
   try {
+    invalidateCRMStoreCache();
     const set = getDeletedOrderIds();
     set.add(orderId);
     const arr = Array.from(set).slice(-500);
@@ -898,16 +912,33 @@ export const addDeletedOrderId = (orderId: string) => {
 export const getCRMStore = (): CRMStoreData => {
   if (typeof window === "undefined") return cleanBaselineStore;
   try {
-    // Purge deprecated v1, v2 and v3 test caches
-    ["wcrm_unified_store_v1", "wcrm_unified_store_v2", "wcrm_unified_store_v3", "wcrm_unified_store_v4", "wcrm_store_version", "wcrm_store_version_v3", "wcrm_store_version_v4", "wcrm_store_updated_at", "wcrm_store_updated_at_v3", "wcrm_store_updated_at_v4"].forEach((k) => {
-      if (localStorage.getItem(k)) localStorage.removeItem(k);
-    });
+    // Purge deprecated v1, v2 and v3 test caches once per page load
+    if (!_legacyKeysCleaned) {
+      _legacyKeysCleaned = true;
+      ["wcrm_unified_store_v1", "wcrm_unified_store_v2", "wcrm_unified_store_v3", "wcrm_unified_store_v4", "wcrm_store_version", "wcrm_store_version_v3", "wcrm_store_version_v4", "wcrm_store_updated_at", "wcrm_store_updated_at_v3", "wcrm_store_updated_at_v4"].forEach((k) => {
+        if (localStorage.getItem(k)) localStorage.removeItem(k);
+      });
+    }
 
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) {
+      invalidateCRMStoreCache();
       localStorage.setItem(STORAGE_KEY, JSON.stringify(cleanBaselineStore));
       return cleanBaselineStore;
     }
+
+    const deletedRaw = localStorage.getItem(DELETED_ORDERS_KEY) || "";
+    const dayKey = new Date().toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
+    if (
+      _cachedStoreResult &&
+      _cachedStoreRaw === raw &&
+      _cachedDeletedRaw === deletedRaw &&
+      _cachedDayKey === dayKey &&
+      typeof structuredClone === "function"
+    ) {
+      return structuredClone(_cachedStoreResult);
+    }
+
     const parsed = JSON.parse(raw);
     const deletedSet = getDeletedOrderIds();
     if (Array.isArray(parsed.deletedOrderIds)) {
@@ -1027,7 +1058,12 @@ export const getCRMStore = (): CRMStoreData => {
       } catch {}
     }
 
-    return result;
+    _cachedStoreRaw = localStorage.getItem(STORAGE_KEY);
+    _cachedDeletedRaw = deletedRaw;
+    _cachedDayKey = dayKey;
+    _cachedStoreResult = result;
+
+    return typeof structuredClone === "function" ? structuredClone(result) : result;
   } catch (err) {
     console.error("Failed to load store:", err);
     return cleanBaselineStore;
@@ -1058,6 +1094,7 @@ export const saveCRMStore = (
     }
 
     localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    invalidateCRMStoreCache();
     window.dispatchEvent(new Event("wcrm_store_updated"));
 
     // Broadcast across all open browser tabs and windows

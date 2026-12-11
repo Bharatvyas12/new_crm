@@ -399,7 +399,7 @@ def _save_store_to_disk():
             "data": _store_cache,
         }
         with open(STORE_FILE_PATH, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
+            json.dump(payload, f, separators=(",", ":"))
     except Exception as e:
         print(f"[Sync] Error saving store to disk: {e}")
 
@@ -2031,8 +2031,8 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
         _store_version += 1
         _store_updated_at = datetime.now(timezone.utc).isoformat()
 
-        # Persist to disk and PostgreSQL
-        _save_store_to_disk()
+        # Persist to disk (off-loop) and PostgreSQL
+        await asyncio.to_thread(_save_store_to_disk)
         await save_store_to_postgres()
         redacted_result = _redact_store_for_actor(_store_cache, actor)
 
