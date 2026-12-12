@@ -933,59 +933,79 @@ async def save_store_to_postgres() -> bool:
     return False
 
 
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
+def _is_shift_for_today_ist(shift: dict, now_ist: Optional[datetime] = None) -> bool:
+    if not isinstance(shift, dict):
+        return False
+    now_dt = now_ist or datetime.now(IST_TZ)
+    today_str = now_dt.strftime("%b %d, %Y")
+    today_iso = now_dt.strftime("%Y-%m-%d")
+
+    shift_date = str(shift.get("date") or "").strip()
+    if shift_date and ((shift_date == today_str) or (today_str in shift_date) or (shift_date == today_iso)):
+        return True
+
+    shift_state = str(shift.get("shiftState") or "").strip().upper()
+    is_completed = shift_state == "COMPLETED"
+
+    try:
+        shift_ts = float(shift.get("checkInTimestamp") or 0)
+    except (TypeError, ValueError):
+        shift_ts = 0.0
+
+    if shift_ts > 0:
+        shift_dt = datetime.fromtimestamp(shift_ts / 1000.0, tz=IST_TZ)
+        if shift_dt.date() == now_dt.date():
+            return True
+        # Completed shifts from a previous IST calendar day expire at midnight even if < 24h elapsed
+        if is_completed:
+            return False
+        now_ts = now_dt.timestamp() * 1000.0
+        return abs(now_ts - shift_ts) < (24 * 3600 * 1000)
+
+    return False
+
+
 def _merge_active_shifts(existing_shifts: dict, incoming_shifts: dict) -> dict:
-    today_str = datetime.now().strftime("%b %d, %Y")
-    today_iso = datetime.now().strftime("%Y-%m-%d")
-    now_ts = time.time() * 1000
+    now_ist = datetime.now(IST_TZ)
     if not isinstance(existing_shifts, dict):
         existing_shifts = {}
     if not isinstance(incoming_shifts, dict):
         incoming_shifts = {}
-    
+
     merged = dict(existing_shifts)
     for emp_code, shift in incoming_shifts.items():
-        if isinstance(shift, dict):
+        if isinstance(shift, dict) and _is_shift_for_today_ist(shift, now_ist):
             shift_state = str(shift.get("shiftState") or "")
-            shift_date = str(shift.get("date") or "")
             shift_ts = float(shift.get("checkInTimestamp") or 0)
-            is_recent = shift_ts > 0 and (now_ts - shift_ts < 24 * 3600 * 1000)
-            is_active = shift_state in ("ACTIVE", "ON_BREAK")
-            is_today = (shift_date == today_str) or (today_str in shift_date) or (shift_date == today_iso) or is_recent
+            existing = merged.get(emp_code)
+            if existing and isinstance(existing, dict):
+                existing_ts = float(existing.get("checkInTimestamp") or 0)
+                existing_state = str(existing.get("shiftState") or "")
+                in_reopened = float(shift.get("reopenedTimestamp") or 0)
+                ex_reopened = float(existing.get("reopenedTimestamp") or 0)
+                ex_out = float(existing.get("checkOutTimestamp") or 0)
+                in_out = float(shift.get("checkOutTimestamp") or 0)
 
-            if is_today:
-                existing = merged.get(emp_code)
-                if existing and isinstance(existing, dict):
-                    existing_ts = float(existing.get("checkInTimestamp") or 0)
-                    existing_state = str(existing.get("shiftState") or "")
-                    in_reopened = float(shift.get("reopenedTimestamp") or 0)
-                    ex_reopened = float(existing.get("reopenedTimestamp") or 0)
-                    ex_out = float(existing.get("checkOutTimestamp") or 0)
-                    in_out = float(shift.get("checkOutTimestamp") or 0)
-
-                    if shift_ts > existing_ts:
-                        merged[emp_code] = shift
-                    elif shift_ts == existing_ts:
-                        if in_reopened > ex_reopened and in_reopened > ex_out:
-                            merged[emp_code] = shift
-                        elif ex_reopened > in_reopened and ex_reopened > in_out:
-                            pass  # Keep Admin-reopened active shift
-                        elif shift_state == "COMPLETED" or existing_state != "COMPLETED":
-                            merged[emp_code] = shift
-                else:
+                if shift_ts > existing_ts:
                     merged[emp_code] = shift
+                elif shift_ts == existing_ts:
+                    if in_reopened > ex_reopened and in_reopened > ex_out:
+                        merged[emp_code] = shift
+                    elif ex_reopened > in_reopened and ex_reopened > in_out:
+                        pass  # Keep Admin-reopened active shift
+                    elif shift_state == "COMPLETED" or existing_state != "COMPLETED":
+                        merged[emp_code] = shift
+            else:
+                merged[emp_code] = shift
 
-    # Keep shifts that belong to today, are recent, or are currently ACTIVE / ON_BREAK
+    # Keep only shifts belonging to today's IST calendar day (or active overnight shifts < 24h)
     cleaned = {}
     for emp_code, shift in merged.items():
-        if isinstance(shift, dict):
-            shift_state = str(shift.get("shiftState") or "")
-            shift_date = str(shift.get("date") or "")
-            shift_ts = float(shift.get("checkInTimestamp") or 0)
-            is_recent = shift_ts > 0 and (now_ts - shift_ts < 24 * 3600 * 1000)
-            is_active = shift_state in ("ACTIVE", "ON_BREAK")
-            is_today = (shift_date == today_str) or (today_str in shift_date) or (shift_date == today_iso) or is_recent
-            if is_today:
-                cleaned[emp_code] = shift
+        if isinstance(shift, dict) and _is_shift_for_today_ist(shift, now_ist):
+            cleaned[emp_code] = shift
     return cleaned
 
 
@@ -994,8 +1014,10 @@ def _reconcile_active_shifts_and_attendance(data: Dict[str, Any]) -> None:
     """Guarantees absolute synchronization between activeShifts and attendance on the backend."""
     if not isinstance(data, dict):
         return
-    today_str = datetime.now().strftime("%b %d, %Y")
-    now_ts = time.time() * 1000
+    now_ist = datetime.now(IST_TZ)
+    today_str = now_ist.strftime("%b %d, %Y")
+    today_iso = now_ist.strftime("%Y-%m-%d")
+    now_ts = now_ist.timestamp() * 1000.0
 
     active_shifts = data.setdefault("activeShifts", {})
     attendance = data.setdefault("attendance", [])
@@ -1014,16 +1036,12 @@ def _reconcile_active_shifts_and_attendance(data: Dict[str, Any]) -> None:
             if c and d:
                 att_map[(c, d)] = idx
 
-    # 1. From activeShifts to attendance
+    # 1. From activeShifts to attendance (and prune previous-day completed/stale shifts)
     for code, shift in list(active_shifts.items()):
-        if isinstance(shift, dict) and shift.get("shiftState") in ("ACTIVE", "ON_BREAK"):
-            shift_date_chk = str(shift.get("date") or "").strip()
-            shift_ts_chk = float(shift.get("checkInTimestamp") or 0)
-            is_recent_chk = shift_ts_chk > 0 and (now_ts - shift_ts_chk < 24 * 3600 * 1000)
-            today_iso_chk = datetime.now().strftime("%Y-%m-%d")
-            if not ((shift_date_chk == today_str) or (today_str in shift_date_chk) or (shift_date_chk == today_iso_chk) or is_recent_chk):
-                active_shifts.pop(code, None)
-                continue
+        if not isinstance(shift, dict) or not _is_shift_for_today_ist(shift, now_ist):
+            active_shifts.pop(code, None)
+            continue
+        if shift.get("shiftState") in ("ACTIVE", "ON_BREAK"):
             c = str(shift.get("employeeCode") or code).strip().lower()
             shift_date = str(shift.get("date") or today_str).strip()
             key = (c, shift_date)
@@ -1056,7 +1074,6 @@ def _reconcile_active_shifts_and_attendance(data: Dict[str, Any]) -> None:
                 att_map[key] = len(attendance) - 1
 
     # 2. From attendance to activeShifts
-    today_iso = datetime.now().strftime("%Y-%m-%d")
     for a in attendance:
         if isinstance(a, dict):
             status = a.get("status")

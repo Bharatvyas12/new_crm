@@ -159,7 +159,7 @@ def test_employee_test_push_and_admin_push_triggers(monkeypatch):
                                 "checkInTime": "09:05 AM",
                                 "verifiedViaQR": True,
                                 "distanceM": 3,
-                                "date": "Dec 11, 2026",
+                                "date": __import__("datetime").datetime.now(sync.IST_TZ).strftime("%b %d, %Y"),
                             }
                         },
                         "tasks": [

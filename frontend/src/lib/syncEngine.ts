@@ -1,7 +1,7 @@
 "use client";
 
 // Unified High-Speed Cross-Device Real-Time Cloud Synchronization Engine
-import { CRMStoreData, STORAGE_KEY, OFFICIAL_STAFF_CODES } from "./store";
+import { CRMStoreData, STORAGE_KEY, OFFICIAL_STAFF_CODES, isShiftForToday } from "./store";
 import { sendSystemPhoneNotification, playNotificationTune } from "./phoneNotifications";
 
 const VERSION_KEY = "wcrm_store_version_v5";
@@ -653,23 +653,14 @@ export const pullStoreFromCloud = async (force: boolean = false, bypassThrottle:
           }
         }
 
-        // 4. Preserve active shifts with intelligent timestamp & date check
+        // 4. Preserve active shifts belonging strictly to today's calendar day (or active overnight <24h)
         let hasLocalShiftToSync = false;
-        const nowTs = Date.now();
-        const todayStrVal = new Date().toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
-        const todayISOVal = new Date().toISOString().split("T")[0];
         const mergedShifts: Record<string, any> = {};
 
-        // Start with server shifts that belong to today (<24h)
+        // Start with server shifts valid for today
         for (const [k, s] of Object.entries(payload.data.activeShifts || {})) {
           if (!s || typeof s !== "object") continue;
-          const sObj = s as any;
-          const sTs = Number(sObj.checkInTimestamp || 0);
-          const sDate = String(sObj.date || "");
-          const isRecent = sTs > 0 && (nowTs - sTs < 24 * 3600 * 1000);
-          const isActive = sObj.shiftState === "ACTIVE" || sObj.shiftState === "ON_BREAK";
-          const isToday = sDate === todayStrVal || sDate.includes(todayStrVal) || sDate === todayISOVal || isRecent || isActive;
-          if (isToday) {
+          if (isShiftForToday(s)) {
             mergedShifts[k] = s;
           }
         }
@@ -679,13 +670,8 @@ export const pullStoreFromCloud = async (force: boolean = false, bypassThrottle:
           for (const [k, l] of Object.entries(prevStore.activeShifts)) {
             if (!l || typeof l !== "object") continue;
             const lObj = l as any;
-            const lTs = Number(lObj.checkInTimestamp || 0);
-            const lDate = String(lObj.date || "");
-            const isRecent = lTs > 0 && (nowTs - lTs < 24 * 3600 * 1000);
-            const isActive = lObj.shiftState === "ACTIVE" || lObj.shiftState === "ON_BREAK";
-            const isToday = lDate === todayStrVal || lDate.includes(todayStrVal) || lDate === todayISOVal || isRecent || isActive;
-
-            if (isToday) {
+            if (isShiftForToday(lObj)) {
+              const lTs = Number(lObj.checkInTimestamp || 0);
               const currentServerShift = mergedShifts[k];
               const sTs = Number(currentServerShift?.checkInTimestamp || 0);
               const sState = String(currentServerShift?.shiftState || "");

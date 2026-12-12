@@ -313,3 +313,60 @@ def test_admin_can_reopen_completed_shift_while_employee_cannot_self_reopen(isol
     assert res3.status_code == 200
     assert res3.json()["data"]["activeShifts"]["E001"]["shiftState"] == "ACTIVE"
     assert res3.json()["data"]["activeShifts"]["E001"]["reopenedTimestamp"] == co_ts + 5000
+
+
+def test_yesterday_completed_shift_within_24h_pruned_on_new_ist_day(isolated_client):
+    """Completed shifts from yesterday (<24h ago) must expire on the new IST day so today Check-In works."""
+    from datetime import datetime, timedelta
+    from app.routers import sync
+
+    now_ist = datetime.now(sync.IST_TZ)
+    yest_end = (now_ist - timedelta(days=1)).replace(hour=23, minute=58, second=0, microsecond=0)
+    yest_ci_ts = int((yest_end - timedelta(minutes=53)).timestamp() * 1000)
+    yest_co_ts = int(yest_end.timestamp() * 1000)
+    yest_str = yest_end.strftime("%b %d, %Y")
+    today_str = now_ist.strftime("%b %d, %Y")
+    today_ts = int(now_ist.timestamp() * 1000)
+
+    yest_completed = {
+        "employeeCode": "E001",
+        "employeeName": "Bharat vyas",
+        "shiftState": "COMPLETED",
+        "checkInTime": "12:26 PM",
+        "checkInTimestamp": yest_ci_ts,
+        "checkOutTime": "01:19 PM",
+        "checkOutTimestamp": yest_co_ts,
+        "totalBreakSeconds": 0,
+        "date": yest_str,
+    }
+    today_completed = {
+        "employeeCode": "E002",
+        "employeeName": "somesh sharma",
+        "shiftState": "COMPLETED",
+        "checkInTime": "09:00 AM",
+        "checkInTimestamp": today_ts,
+        "checkOutTime": "10:00 AM",
+        "checkOutTimestamp": today_ts + 1000,
+        "totalBreakSeconds": 0,
+        "date": today_str,
+    }
+
+    assert sync._is_shift_for_today_ist(yest_completed, now_ist) is False
+    assert sync._is_shift_for_today_ist(today_completed, now_ist) is True
+
+    merged = sync._merge_active_shifts({"E001": yest_completed, "E002": today_completed}, {})
+    assert "E001" not in merged
+    assert "E002" in merged
+
+    # Also verify GET /sync/store reconciles and prunes stale yesterday COMPLETED shifts
+    sync._store_cache["activeShifts"] = {"E001": yest_completed, "E002": today_completed}
+    adm_login = isolated_client.post(
+        "/api/v1/sync/login",
+        json={"identifier": "admin@crm.com", "password": "admin123", "deviceName": "AdminPC"},
+    )
+    adm_token = adm_login.json()["syncToken"]
+    store_res = isolated_client.get("/api/v1/sync/store", headers={"X-Sync-Token": adm_token})
+    assert store_res.status_code == 200
+    returned_shifts = store_res.json()["data"]["activeShifts"]
+    assert "E001" not in returned_shifts
+    assert "E002" in returned_shifts

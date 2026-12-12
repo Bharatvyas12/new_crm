@@ -1003,10 +1003,8 @@ export const getCRMStore = (): CRMStoreData => {
         const todayStr = new Date().toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
         Object.values(parsedShifts).forEach((s: any) => {
           if (!s || typeof s !== "object") return;
-          const ts = Number(s.checkInTimestamp || 0);
-          const isRecent = ts > 0 && Math.abs(Date.now() - ts) < 24 * 3600 * 1000;
-          const isToday = isRecent || String(s.date || "").includes(todayStr.split(",")[0]);
-          if (isToday && (s.shiftState === "ACTIVE" || s.shiftState === "ON_BREAK")) {
+          if (!isShiftForToday(s)) return;
+          if (s.shiftState === "ACTIVE" || s.shiftState === "ON_BREAK") {
             const key = `${(s.employeeCode || "").trim().toLowerCase()}_${todayStr}`;
             if (!attMap.has(key) || attMap.get(key)?.status !== "Present") {
               attMap.set(key, {
@@ -2195,23 +2193,43 @@ export const getDynamicWorkedHours = (
   };
 };
 
-export const isShiftForToday = (shift: any): boolean => {
+const formatLocalISODate = (d: Date): string => {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+};
+
+export function isShiftForToday(shift: any): boolean {
   if (!shift || typeof shift !== "object") return false;
+  const now = new Date();
+  const todayDateStr = now.toDateString();
+  const todayLocale = now.toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
+  const todayLocalISO = formatLocalISODate(now);
+  const todayUTCISO = now.toISOString().split("T")[0];
+
+  const isCompleted = String(shift.shiftState || "").trim().toUpperCase() === "COMPLETED";
   const ts = Number(shift.checkInTimestamp || 0);
   if (ts > 0) {
+    const isSameDate = new Date(ts).toDateString() === todayDateStr;
+    if (isSameDate) return true;
+    // A COMPLETED shift from a previous calendar day must never block today's Check-In even if < 24h elapsed
+    if (isCompleted) return false;
     const isWithin24h = Math.abs(Date.now() - ts) < 24 * 3600 * 1000;
-    const isSameDate = new Date(ts).toDateString() === new Date().toDateString();
-    if (isSameDate || isWithin24h) return true;
+    return isWithin24h;
   }
   const dateStr = String(shift.date || "").trim();
   if (!dateStr) return false;
-  const todayLocale = new Date().toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
-  const todayISO = new Date().toISOString().split("T")[0];
-  if (dateStr === todayLocale || dateStr === todayISO || dateStr.includes(todayLocale.split(",")[0])) {
+  if (
+    dateStr === todayLocale ||
+    dateStr === todayLocalISO ||
+    dateStr === todayUTCISO ||
+    dateStr.includes(todayLocale)
+  ) {
     return true;
   }
   return false;
-};
+}
 
 export const findActiveShiftInStore = (
   store: CRMStoreData,
@@ -2302,8 +2320,9 @@ export const getEmployeeLiveStatus = (
   const isTodayShift = Boolean(rawShift && isShiftForToday(rawShift));
   const shift = isTodayShift ? rawShift : null;
 
-  const todayStr = new Date().toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
-  const todayISO = new Date().toISOString().split("T")[0];
+  const todayNow = new Date();
+  const todayStr = todayNow.toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
+  const todayISO = formatLocalISODate(todayNow);
 
   const matchingAtts = (store.attendance || []).filter((a) => {
     if (!a) return false;

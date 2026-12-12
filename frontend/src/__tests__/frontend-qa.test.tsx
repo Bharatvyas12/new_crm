@@ -1,7 +1,7 @@
 import React from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import { isShiftForToday, ComplaintItem } from "@/lib/store";
+import { isShiftForToday, getActiveShift, getEmployeeLiveStatus, getCRMStore, ComplaintItem } from "@/lib/store";
 import {
   parseCRMDate,
   formatLeavePeriod,
@@ -301,5 +301,66 @@ describe("Frontend QA & UX Suite", () => {
     expect(updatedStore.activeShifts.E001.shiftState).toBe("ACTIVE");
     expect(updatedStore.activeShifts.E001.checkOutTime).toBeUndefined();
     expect(updatedStore.activeShifts.E001.reopenedTimestamp).toBeGreaterThan(0);
+  });
+
+  it("Shift rollover: yesterday COMPLETED shift (<24h ago) never blocks today Check-In", () => {
+    const now = new Date();
+    const yesterdayEnd = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() - 1,
+      23,
+      58,
+      0
+    );
+    const yesterdayStr = yesterdayEnd.toLocaleDateString("en-US", {
+      month: "short",
+      day: "2-digit",
+      year: "numeric",
+    });
+    const yesterdayCompletedShift = {
+      employeeCode: "E001",
+      employeeName: "Bharat vyas",
+      department: "Operations",
+      date: yesterdayStr,
+      checkInTime: "12:26 PM",
+      checkInTimestamp: yesterdayEnd.getTime() - 53 * 60 * 1000,
+      checkOutTime: "01:19 PM",
+      checkOutTimestamp: yesterdayEnd.getTime(),
+      totalBreakSeconds: 0,
+      shiftState: "COMPLETED" as const,
+      distanceM: 0,
+    };
+
+    // Must return false for yesterday's COMPLETED shift even though < 24h elapsed
+    expect(isShiftForToday(yesterdayCompletedShift)).toBe(false);
+
+    localStorage.setItem(
+      "wcrm_unified_store_v5",
+      JSON.stringify({
+        activeShifts: { E001: yesterdayCompletedShift },
+        attendance: [
+          {
+            id: "att-yest",
+            employeeCode: "E001",
+            employeeName: "Bharat vyas",
+            department: "Operations",
+            date: yesterdayStr,
+            checkIn: "12:26 PM",
+            checkOut: "01:19 PM",
+            workedHours: 0.9,
+            overtimeHours: 0,
+            classification: "PARTIAL_DAY",
+            status: "Present",
+            distanceM: 0,
+          },
+        ],
+      })
+    );
+
+    expect(getActiveShift("E001", "Bharat vyas")).toBeNull();
+    const live = getEmployeeLiveStatus(getCRMStore(), "E001", "Bharat vyas");
+    expect(live.shiftState).toBe("NOT_STARTED");
+    expect(live.shift).toBeNull();
   });
 });
