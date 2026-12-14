@@ -370,3 +370,144 @@ async def test_scheduler_shift_reminders_and_5min_shop_hours_alerts(monkeypatch)
     finally:
         sync._store_cache.clear()
         sync._store_cache.update(orig_cache)
+
+
+def test_dead_endpoint_rejects_resubscribe_and_redacts_store(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    async def noop_async(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(sync, "_save_store_to_disk", lambda: None)
+    monkeypatch.setattr(sync, "save_store_to_postgres", noop_async)
+    monkeypatch.setattr(sync, "load_store_from_postgres", noop_async)
+    monkeypatch.setattr(sync, "_load_store_from_disk", lambda: None)
+
+    orig_cache = dict(sync._store_cache)
+    orig_subs = dict(sync._push_subscriptions)
+    orig_pruned = set(sync._pruned_push_endpoints)
+    sync._store_cache.clear()
+    sync._store_cache.update(sync._get_initial_clean_store())
+    sync._push_subscriptions.clear()
+    sync._pruned_push_endpoints.clear()
+
+    dead_ep = "https://fcm.googleapis.com/dead-e010-410"
+    fresh_ep = "https://fcm.googleapis.com/fresh-e010-v2"
+    try:
+        # 1. Record pruned endpoint (410 Gone)
+        sync._record_dead_endpoints([dead_ep])
+        assert dead_ep in sync._store_cache.get("_deadPushEndpoints", {})
+
+        # _redact_store_for_actor must strip _deadPushEndpoints
+        redacted_adm = sync._redact_store_for_actor(sync._store_cache, {"role": "ADMIN", "code": "ADMIN001"})
+        assert "_deadPushEndpoints" not in redacted_adm
+
+        with TestClient(app) as client:
+            e10_token = sync._create_sync_token("E010", "EMPLOYEE")
+
+            # 2. Cached dead endpoint sent without forceRefresh -> resubscribeRequired: True, NOT stored
+            res_stale = client.post(
+                "/api/v1/sync/push-subscribe",
+                headers={"X-Sync-Token": e10_token},
+                json={"subscription": {"endpoint": dead_ep}, "employeeCode": "E010"},
+            )
+            assert res_stale.status_code == 200
+            body_stale = res_stale.json()
+            assert body_stale["status"] == "resubscribe_required"
+            assert body_stale["resubscribeRequired"] is True
+            assert dead_ep not in sync._push_subscriptions
+
+            # 3. Fresh endpoint registered cleanly
+            res_fresh = client.post(
+                "/api/v1/sync/push-subscribe",
+                headers={"X-Sync-Token": e10_token},
+                json={"subscription": {"endpoint": fresh_ep}, "employeeCode": "E010"},
+            )
+            assert res_fresh.status_code == 200
+            assert res_fresh.json()["status"] == "subscribed"
+            assert fresh_ep in sync._push_subscriptions
+    finally:
+        sync._store_cache.clear()
+        sync._store_cache.update(orig_cache)
+        sync._push_subscriptions.clear()
+        sync._push_subscriptions.update(orig_subs)
+        sync._pruned_push_endpoints.clear()
+        sync._pruned_push_endpoints.update(orig_pruned)
+
+
+@pytest.mark.asyncio
+async def test_scheduler_sequential_dispatch_prunes_dead_endpoint_without_duplicate_410(monkeypatch):
+    from datetime import datetime
+
+    attempts = []
+
+    class FakeWebPushException(Exception):
+        def __init__(self, status_code=None):
+            self.response = types.SimpleNamespace(status_code=status_code) if status_code else None
+
+    def fake_webpush(subscription_info, **kwargs):
+        ep = subscription_info["endpoint"]
+        attempts.append(ep)
+        if ep.endswith("e010-410"):
+            raise FakeWebPushException(status_code=410)
+
+    fake_mod = types.SimpleNamespace(webpush=fake_webpush, WebPushException=FakeWebPushException)
+    monkeypatch.setitem(sys.modules, "pywebpush", fake_mod)
+
+    async def noop_async(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(sync, "_ensure_store_loaded", noop_async)
+    monkeypatch.setattr(sync, "_save_store_to_disk", lambda: None)
+    monkeypatch.setattr(sync, "save_store_to_postgres", noop_async)
+
+    orig_cache = dict(sync._store_cache)
+    orig_subs = dict(sync._push_subscriptions)
+    orig_pruned = set(sync._pruned_push_endpoints)
+    sync._store_cache.clear()
+    sync._push_subscriptions.clear()
+    sync._pruned_push_endpoints.clear()
+
+    try:
+        now_ist = datetime(2026, 12, 14, 11, 0, 0, tzinfo=sync.IST_TZ)
+        today_iso = now_ist.strftime("%Y-%m-%d")
+        sync._store_cache.update({
+            "settings": {"shiftStart": "08:00", "shiftEnd": "20:00"},
+            "employees": [
+                {"id": "1", "code": "E010", "name": "Dev", "role": "EMPLOYEE", "status": "Active"},
+            ],
+            "leaves": [],
+            "activeShifts": {},
+            "attendance": [],
+            "orders": [{"id": "o1", "orderCode": "ORD-9", "customerName": "Shop", "status": "Broadcasted"}],
+            "tasks": [{"id": "t1", "title": "Task E010", "status": "Assigned", "assigneeCode": "E010"}],
+            "_schedulerState": {
+                "sentFlags": {f"checkin:{today_iso}:E010": now_ist.timestamp()},
+                "lastOrderReminderAt": 0.0,
+                "lastTaskReminderAt": {},
+            },
+        })
+        sync._push_subscriptions["https://fcm/e010-410"] = {
+            "subscription": {"endpoint": "https://fcm/e010-410"},
+            "employeeCode": "E010",
+        }
+        sync._push_subscriptions["https://fcm/e011-ok"] = {
+            "subscription": {"endpoint": "https://fcm/e011-ok"},
+            "employeeCode": "E011",
+        }
+
+        dispatches = await sync._run_notification_scheduler_tick(now_ist=now_ist)
+        # Expect 2 scheduler dispatches: EMPLOYEES order reminder + E010 task reminder
+        assert len(dispatches) == 2
+        # Dead E010 endpoint was hit ONCE on the first dispatch, pruned cleanly, and NOT hit again on the second dispatch!
+        assert attempts.count("https://fcm/e010-410") == 1
+        assert "https://fcm/e010-410" not in sync._push_subscriptions
+        assert "https://fcm/e010-410" in sync._store_cache.get("_deadPushEndpoints", {})
+    finally:
+        sync._store_cache.clear()
+        sync._store_cache.update(orig_cache)
+        sync._push_subscriptions.clear()
+        sync._push_subscriptions.update(orig_subs)
+        sync._pruned_push_endpoints.clear()
+        sync._pruned_push_endpoints.update(orig_pruned)

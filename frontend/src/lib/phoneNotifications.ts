@@ -151,6 +151,42 @@ async function fetchActiveVapidPublicKey(apiBaseUrl: string): Promise<string> {
   return VAPID_PUBLIC_KEY;
 }
 
+async function postSubscriptionToBackend(
+  apiBaseUrl: string,
+  token: string,
+  subJSON: PushSubscriptionJSON,
+  employeeCode: string,
+  forceRefresh: boolean = false
+): Promise<{ ok: boolean; resubscribeRequired?: boolean }> {
+  const bodyStr = JSON.stringify({
+    subscription: subJSON,
+    employeeCode,
+    userAgent: navigator.userAgent,
+    forceRefresh,
+  });
+  const headers = {
+    "Content-Type": "application/json",
+    "X-Sync-Token": token,
+  };
+  for (const base of [apiBaseUrl, DIRECT_RENDER_URL]) {
+    try {
+      const res = await fetch(`${base}/sync/push-subscribe`, {
+        method: "POST",
+        headers,
+        body: bodyStr,
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        return { ok: true, resubscribeRequired: Boolean(data?.resubscribeRequired) };
+      }
+      if (res.status < 500) return { ok: false };
+    } catch {
+      // retry next URL
+    }
+  }
+  return { ok: false };
+}
+
 /**
  * Subscribes the device to background OS push notifications via W3C Push Service
  */
@@ -211,29 +247,32 @@ export const subscribeToWebPush = async (userCode?: string): Promise<boolean> =>
       }
       const code = (resolvedCode || "ALL").trim().toUpperCase();
 
-      // 3. Send subscription to backend (with DIRECT_RENDER_URL fallback)
-      const bodyStr = JSON.stringify({
-        subscription: subJSON,
-        employeeCode: code,
-        userAgent: navigator.userAgent,
-      });
-      const headers = {
-        "Content-Type": "application/json",
-        "X-Sync-Token": token,
-      };
-      for (const base of [API_BASE_URL, DIRECT_RENDER_URL]) {
-        try {
-          const res = await fetch(`${base}/sync/push-subscribe`, {
-            method: "POST",
-            headers,
-            body: bodyStr,
-          });
-          if (res.ok) return true;
-          if (res.status < 500) return false;
-        } catch {
-          // retry next URL
-        }
+      // 3. Send subscription to backend (with DIRECT_RENDER_URL fallback & single auto-heal pass)
+      const firstAttempt = await postSubscriptionToBackend(API_BASE_URL, token, subJSON, code, false);
+      if (firstAttempt.ok && !firstAttempt.resubscribeRequired) {
+        return true;
       }
+
+      if (firstAttempt.resubscribeRequired) {
+        const oldEndpoint = subJSON.endpoint || "";
+        await subscription.unsubscribe().catch(() => {});
+        const freshSubscription = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: expectedKeyBytes as unknown as BufferSource,
+        });
+        if (!freshSubscription) return false;
+        const freshJSON = freshSubscription.toJSON();
+        const sameEndpointReturned = Boolean(freshJSON.endpoint && freshJSON.endpoint === oldEndpoint);
+        const retryAttempt = await postSubscriptionToBackend(
+          API_BASE_URL,
+          token,
+          freshJSON,
+          code,
+          sameEndpointReturned
+        );
+        return Boolean(retryAttempt.ok && !retryAttempt.resubscribeRequired);
+      }
+
       return false;
     }
     return false;

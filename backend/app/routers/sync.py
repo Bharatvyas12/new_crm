@@ -28,6 +28,44 @@ _store_updated_at: str = datetime.now(timezone.utc).isoformat()
 _push_subscriptions: Dict[str, Dict[str, Any]] = {}
 _pruned_push_endpoints: set[str] = set()
 _last_push_diagnostics: Dict[str, Any] = {"failed_details": [], "cleaned_count": 0}
+_DEAD_ENDPOINT_TTL_SEC = 30 * 86400
+_MAX_DEAD_ENDPOINTS = 500
+
+
+def _prune_dead_endpoints_map(dead_map: Any, now_epoch: Optional[float] = None) -> Dict[str, float]:
+    """Expires entries older than 30 days and keeps at most the 500 most recent dead endpoints."""
+    cutoff = (now_epoch if now_epoch is not None else time.time()) - _DEAD_ENDPOINT_TTL_SEC
+    cleaned: Dict[str, float] = {}
+    if not isinstance(dead_map, dict):
+        return cleaned
+    for ep, ts_val in dead_map.items():
+        if not isinstance(ep, str) or not ep:
+            continue
+        try:
+            ts = float(ts_val)
+        except (TypeError, ValueError):
+            ts = 0.0
+        if ts >= cutoff:
+            cleaned[ep] = ts
+    if len(cleaned) > _MAX_DEAD_ENDPOINTS:
+        cleaned = dict(sorted(cleaned.items(), key=lambda kv: kv[1], reverse=True)[:_MAX_DEAD_ENDPOINTS])
+    return cleaned
+
+
+def _record_dead_endpoints(endpoints: list[str]) -> None:
+    if not endpoints:
+        return
+    now_epoch = time.time()
+    dead_map = _store_cache.get("_deadPushEndpoints")
+    if not isinstance(dead_map, dict):
+        dead_map = {}
+    for ep in endpoints:
+        if ep:
+            _pruned_push_endpoints.add(ep)
+            _push_subscriptions.pop(ep, None)
+            dead_map[ep] = now_epoch
+    _store_cache["_deadPushEndpoints"] = _prune_dead_endpoints_map(dead_map, now_epoch)
+    _store_cache["_push_subscriptions"] = _push_subscriptions
 
 
 def _get_initial_clean_store() -> Dict[str, Any]:
@@ -421,9 +459,15 @@ def _load_store_from_disk():
                     _store_cache = data
                     _store_version = payload.get("version", 1)
                     _store_updated_at = payload.get("updated_at", datetime.now(timezone.utc).isoformat())
+                    dead_map = _prune_dead_endpoints_map(data.get("_deadPushEndpoints"))
+                    _store_cache["_deadPushEndpoints"] = dead_map
+                    _pruned_push_endpoints.update(dead_map.keys())
                     subs = data.get("_push_subscriptions")
                     if isinstance(subs, dict):
-                        _push_subscriptions.update(subs)
+                        _push_subscriptions.update({
+                            k: v for k, v in subs.items()
+                            if k not in _pruned_push_endpoints
+                        })
                     return
         except Exception as e:
             print(f"[Sync] Error reading store from disk: {e}")
@@ -811,6 +855,13 @@ async def load_store_from_postgres() -> bool:
                 _store_version = max(_store_version, record.version or 1)
                 _store_updated_at = record.updated_at or _store_updated_at
 
+                merged_dead = _prune_dead_endpoints_map({
+                    **(pg_data.get("_deadPushEndpoints") or {}),
+                    **(_store_cache.get("_deadPushEndpoints") or {}),
+                })
+                _pruned_push_endpoints.update(merged_dead.keys())
+                _store_cache["_deadPushEndpoints"] = merged_dead
+
                 subs = pg_data.get("_push_subscriptions")
                 if isinstance(subs, dict):
                     merged_subs = {
@@ -906,6 +957,17 @@ async def save_store_to_postgres() -> bool:
                     existing_data.get("activeShifts", {}),
                     _store_cache.get("activeShifts", {})
                 )
+                merged_dead = _prune_dead_endpoints_map({
+                    **{
+                        k: v
+                        for k, v in (existing_data.get("_deadPushEndpoints") or {}).items()
+                        if k not in _push_subscriptions
+                    },
+                    **(_store_cache.get("_deadPushEndpoints") or {}),
+                })
+                _pruned_push_endpoints.update(merged_dead.keys())
+                _store_cache["_deadPushEndpoints"] = merged_dead
+
                 merged_subs = {
                     k: v
                     for k, v in {
@@ -937,6 +999,7 @@ async def save_store_to_postgres() -> bool:
                     "ledger": merged_ledger,
                     "auditLogs": merged_audits,
                     "_push_subscriptions": merged_subs,
+                    "_deadPushEndpoints": merged_dead,
                     "_schedulerState": merged_sched,
                 }
                 record.version = max(record.version or 1, _store_version)
@@ -1137,6 +1200,7 @@ class PushSubscriptionPayload(BaseModel):
     subscription: Dict[str, Any]
     employeeCode: Optional[str] = "ALL"
     userAgent: Optional[str] = None
+    forceRefresh: bool = False
 
 
 @router.get("/vapid-public-key")
@@ -1155,7 +1219,20 @@ async def subscribe_to_push(payload: PushSubscriptionPayload, request: Request):
         norm_code = actor["code"]
     if endpoint:
         async with _store_lock:
+            dead_map = _store_cache.get("_deadPushEndpoints") or {}
+            is_known_dead = endpoint in _pruned_push_endpoints or endpoint in dead_map
+            if not payload.forceRefresh and is_known_dead:
+                return {
+                    "status": "resubscribe_required",
+                    "resubscribeRequired": True,
+                    "employeeCode": norm_code,
+                    "count": len(_push_subscriptions),
+                }
+
             _pruned_push_endpoints.discard(endpoint)
+            if isinstance(dead_map, dict):
+                dead_map.pop(endpoint, None)
+                _store_cache["_deadPushEndpoints"] = dead_map
             _push_subscriptions[endpoint] = {
                 "subscription": payload.subscription,
                 "employeeCode": norm_code,
@@ -1268,10 +1345,7 @@ async def dispatch_web_push_async(
     )
     if expired_endpoints:
         async with _store_lock:
-            for ep in expired_endpoints:
-                _pruned_push_endpoints.add(ep)
-                _push_subscriptions.pop(ep, None)
-            _store_cache["_push_subscriptions"] = _push_subscriptions
+            _record_dead_endpoints(expired_endpoints)
             await asyncio.to_thread(_save_store_to_disk)
             try:
                 await save_store_to_postgres()
@@ -1300,9 +1374,10 @@ def _broadcast_web_push_detailed(
 ) -> tuple[int, list[str], list[Dict[str, Any]]]:
     """Sends high-urgency background Web Push in parallel across devices and identifies stale endpoints."""
     global _push_subscriptions
+    dead_map = _store_cache.get("_deadPushEndpoints") or {}
     if isinstance(_store_cache.get("_push_subscriptions"), dict) and _store_cache["_push_subscriptions"]:
         for ep, sub_item in _store_cache["_push_subscriptions"].items():
-            if ep not in _push_subscriptions and ep not in _pruned_push_endpoints:
+            if ep not in _push_subscriptions and ep not in _pruned_push_endpoints and ep not in dead_map:
                 _push_subscriptions[ep] = sub_item
 
     if not _push_subscriptions:
@@ -1381,12 +1456,8 @@ def _broadcast_web_push_detailed(
             if err_detail:
                 failed_details.append(err_detail)
 
-    for ep in expired_endpoints:
-        _pruned_push_endpoints.add(ep)
-        _push_subscriptions.pop(ep, None)
-
     if expired_endpoints:
-        _store_cache["_push_subscriptions"] = _push_subscriptions
+        _record_dead_endpoints(expired_endpoints)
         _save_store_to_disk()
 
     _last_push_diagnostics["failed_details"] = failed_details
@@ -1491,6 +1562,7 @@ def _redact_store_for_actor(store_data: Dict[str, Any], actor: Dict[str, Any]) -
     """Strips internal push/scheduler state from all responses and redacts sensitive PII/financials for non-admins."""
     clean = dict(store_data or {})
     clean.pop("_push_subscriptions", None)
+    clean.pop("_deadPushEndpoints", None)
     clean.pop("_schedulerState", None)
 
     is_admin = actor.get("role") == "ADMIN"
@@ -2120,6 +2192,7 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
             "auditLogs": _merge_audit_logs(_store_cache.get("auditLogs", []), incoming.get("auditLogs", [])),
             "deletedOrderIds": all_deleted_orders,
             "_push_subscriptions": _push_subscriptions,
+            "_deadPushEndpoints": _prune_dead_endpoints_map(_store_cache.get("_deadPushEndpoints") or {}),
             "_schedulerState": dict(_store_cache.get("_schedulerState") or {}),
         }
         _reconcile_active_shifts_and_attendance(merged)
@@ -3093,19 +3166,17 @@ async def _run_notification_scheduler_tick(now_ist: Optional[datetime] = None) -
                 print(f"[Scheduler] Persist state note: {exc}")
 
     if dispatches:
-        await asyncio.gather(
-            *[
-                dispatch_web_push_async(
+        for d in dispatches:
+            try:
+                await dispatch_web_push_async(
                     d["title"],
                     d["body"],
                     d["url"],
                     d["target_code"],
                     tag=d["tag"],
                 )
-                for d in dispatches
-            ],
-            return_exceptions=True,
-        )
+            except Exception as exc:
+                print(f"[Scheduler] Dispatch note ({d.get('target_code')}): {exc}")
     return dispatches
 
 

@@ -408,4 +408,56 @@ describe("Employee -> Admin Cloud Sync Resilience", () => {
     expect(sendSpy).toHaveBeenCalledTimes(2);
     expect(sendSpy.mock.calls.map((c) => c[0]).join(" | ")).toMatch(/Task Review Needed.*Leave Application/);
   });
+
+  it("auto-heals stale 410 subscription when push-subscribe returns resubscribeRequired: true", async () => {
+    const oldSub = {
+      endpoint: "https://fcm.googleapis.com/old-410",
+      options: {},
+      unsubscribe: vi.fn().mockResolvedValue(true),
+      toJSON: () => ({ endpoint: "https://fcm.googleapis.com/old-410", keys: { p256dh: "a", auth: "b" } }),
+    };
+    const freshSub = {
+      endpoint: "https://fcm.googleapis.com/fresh-ok",
+      options: {},
+      unsubscribe: vi.fn().mockResolvedValue(true),
+      toJSON: () => ({ endpoint: "https://fcm.googleapis.com/fresh-ok", keys: { p256dh: "c", auth: "d" } }),
+    };
+    const pushManager = {
+      getSubscription: vi.fn().mockResolvedValue(oldSub),
+      subscribe: vi.fn().mockResolvedValue(freshSub),
+    };
+    Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true,
+      value: {
+        register: vi.fn().mockResolvedValue({}),
+        ready: Promise.resolve({ pushManager }),
+      },
+    });
+    if (!("PushManager" in window)) {
+      Object.defineProperty(window, "PushManager", { configurable: true, value: function () {} });
+    }
+
+    global.fetch = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ publicKey: phoneNotifications.VAPID_PUBLIC_KEY }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ status: "resubscribe_required", resubscribeRequired: true }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ status: "subscribed", resubscribeRequired: false }),
+      }) as unknown as typeof fetch;
+
+    const ok = await phoneNotifications.subscribeToWebPush("E010");
+    expect(ok).toBe(true);
+    expect(oldSub.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(pushManager.subscribe).toHaveBeenCalledTimes(1);
+  });
 });
