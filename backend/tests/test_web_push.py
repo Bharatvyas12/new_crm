@@ -74,6 +74,10 @@ def test_target_matches_subscriber_case_insensitive_and_admin():
     assert sync._target_matches_subscriber("ALL", "ADMIN") is False
     assert sync._target_matches_subscriber("E002", "E001") is False
     assert sync._target_matches_subscriber("E001", "ADMIN") is False
+    assert sync._target_matches_subscriber("E001", "EMPLOYEES") is True
+    assert sync._target_matches_subscriber("ALL", "EMPLOYEES") is True
+    assert sync._target_matches_subscriber("ADMIN", "EMPLOYEES") is False
+    assert sync._target_matches_subscriber("ADMIN001", "EMPLOYEES") is False
 
 
 def test_employee_test_push_and_admin_push_triggers(monkeypatch):
@@ -82,12 +86,13 @@ def test_employee_test_push_and_admin_push_triggers(monkeypatch):
 
     pushed_events = []
 
-    async def fake_dispatch(title, body, url="/app", target_code=None):
+    async def fake_dispatch(title, body, url="/app", target_code=None, tag=None):
         pushed_events.append({
             "title": title,
             "body": body,
             "url": url,
             "target_code": target_code,
+            "tag": tag,
         })
         return 1
 
@@ -207,3 +212,161 @@ def test_employee_test_push_and_admin_push_triggers(monkeypatch):
         sync._store_cache.update(orig_cache)
         sync._push_subscriptions.clear()
         sync._push_subscriptions.update(orig_subs)
+
+
+def test_permanent_push_failure_prunes_400_403_and_consecutive_401(monkeypatch):
+    class FakeWebPushException(Exception):
+        def __init__(self, status_code=None):
+            self.response = types.SimpleNamespace(status_code=status_code) if status_code else None
+
+    def fake_webpush(subscription_info, **kwargs):
+        ep = subscription_info["endpoint"]
+        if ep.endswith("bad400"):
+            raise FakeWebPushException(status_code=400)
+        if ep.endswith("bad403"):
+            raise FakeWebPushException(status_code=403)
+        if ep.endswith("bad401"):
+            raise FakeWebPushException(status_code=401)
+
+    fake_mod = types.SimpleNamespace(webpush=fake_webpush, WebPushException=FakeWebPushException)
+    monkeypatch.setitem(sys.modules, "pywebpush", fake_mod)
+    monkeypatch.setattr(sync, "_save_store_to_disk", lambda: None)
+
+    orig_subs = dict(sync._push_subscriptions)
+    orig_pruned = set(sync._pruned_push_endpoints)
+    sync._push_subscriptions.clear()
+    sync._pruned_push_endpoints.clear()
+    sync._store_cache["_push_subscriptions"] = {}
+    try:
+        sync._push_subscriptions["https://fcm/ok"] = {"subscription": {"endpoint": "https://fcm/ok"}, "employeeCode": "E001"}
+        sync._push_subscriptions["https://fcm/bad400"] = {"subscription": {"endpoint": "https://fcm/bad400"}, "employeeCode": "E002"}
+        sync._push_subscriptions["https://fcm/bad403"] = {"subscription": {"endpoint": "https://fcm/bad403"}, "employeeCode": "E003"}
+        sync._push_subscriptions["https://fcm/bad401"] = {"subscription": {"endpoint": "https://fcm/bad401"}, "employeeCode": "E004"}
+
+        sent1, expired1, details1 = sync._broadcast_web_push_detailed("T", "B", "/app", target_code="EMPLOYEES")
+        assert sent1 == 1
+        assert "https://fcm/bad400" in expired1 and "https://fcm/bad403" in expired1
+        assert "https://fcm/bad400" not in sync._push_subscriptions
+        assert "https://fcm/bad403" not in sync._push_subscriptions
+        # 1st 401 kept once with consecutiveFailures=1
+        assert "https://fcm/bad401" in sync._push_subscriptions
+        assert sync._push_subscriptions["https://fcm/bad401"]["consecutiveFailures"] == 1
+        assert len(details1) == 3
+
+        # 2nd consecutive 401 prunes endpoint permanently
+        sent2, expired2, _ = sync._broadcast_web_push_detailed("T", "B", "/app", target_code="EMPLOYEES")
+        assert sent2 == 1
+        assert "https://fcm/bad401" in expired2
+        assert "https://fcm/bad401" not in sync._push_subscriptions
+        assert "https://fcm/bad401" in sync._pruned_push_endpoints
+    finally:
+        sync._push_subscriptions.clear()
+        sync._push_subscriptions.update(orig_subs)
+        sync._pruned_push_endpoints.clear()
+        sync._pruned_push_endpoints.update(orig_pruned)
+
+
+@pytest.mark.asyncio
+async def test_scheduler_shift_reminders_and_5min_shop_hours_alerts(monkeypatch):
+    from datetime import datetime
+
+    pushed = []
+
+    async def fake_dispatch(title, body, url="/app", target_code=None, tag=None):
+        pushed.append({"title": title, "body": body, "url": url, "target_code": target_code, "tag": tag})
+        return 1
+
+    async def noop_async(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(sync, "dispatch_web_push_async", fake_dispatch)
+    monkeypatch.setattr(sync, "_ensure_store_loaded", noop_async)
+    monkeypatch.setattr(sync, "_save_store_to_disk", lambda: None)
+    monkeypatch.setattr(sync, "save_store_to_postgres", noop_async)
+
+    orig_cache = dict(sync._store_cache)
+    sync._store_cache.clear()
+    try:
+        base_date = datetime(2026, 12, 14, 8, 5, 0, tzinfo=sync.IST_TZ)
+        today_str = base_date.strftime("%b %d, %Y")
+        today_iso = base_date.strftime("%Y-%m-%d")
+
+        sync._store_cache.update({
+            "settings": {"shiftStart": "08:00", "shiftEnd": "20:00"},
+            "employees": [
+                {"id": "1", "code": "ADMIN001", "name": "Admin", "role": "ADMIN", "status": "Active"},
+                {"id": "2", "code": "E001", "name": "Bharat", "role": "EMPLOYEE", "status": "Active"},
+                {"id": "3", "code": "E002", "name": "Somesh", "role": "EMPLOYEE", "status": "Active"},
+                {"id": "4", "code": "E003", "name": "Ramesh", "role": "EMPLOYEE", "status": "Active"},
+            ],
+            "leaves": [
+                {
+                    "id": "lv-1",
+                    "employeeCode": "E002",
+                    "employeeName": "Somesh",
+                    "startDate": today_iso,
+                    "endDate": today_iso,
+                    "status": "APPROVED",
+                }
+            ],
+            "activeShifts": {
+                "E003": {
+                    "employeeCode": "E003",
+                    "employeeName": "Ramesh",
+                    "shiftState": "ACTIVE",
+                    "checkInTimestamp": int(base_date.timestamp() * 1000),
+                    "date": today_str,
+                }
+            },
+            "attendance": [],
+            "orders": [
+                {"id": "o1", "orderCode": "ORD-1", "customerName": "Gupta Hardware", "status": "Broadcasted"},
+                {"id": "o2", "orderCode": "ORD-2", "customerName": "Done", "status": "Broadcasted", "isDeleted": True},
+            ],
+            "tasks": [
+                {"id": "t1", "title": "Stock Bay", "status": "Assigned", "assigneeCode": "E001"},
+                {"id": "t2", "title": "Reupload Slip", "status": "In Progress", "assigneeCode": "E003", "evidenceNote": "[REJECTED: blurry]"},
+                {"id": "t3", "title": "Working Normal", "status": "In Progress", "assigneeCode": "E003"},
+                {"id": "t4", "title": "Leave Staff Task", "status": "Assigned", "assigneeCode": "E002"},
+            ],
+        })
+
+        # Tick 1 at 08:05 IST: Check-In push only to E001 (E002 on leave, E003 already checked in), plus Order & Task 5m pushes
+        await sync._run_notification_scheduler_tick(now_ist=base_date)
+        targets = [(p["target_code"], p["tag"]) for p in pushed]
+        assert ("E001", f"wcrm-shift-checkin-{today_iso}") in targets
+        assert ("E002", f"wcrm-shift-checkin-{today_iso}") not in targets
+        assert ("E003", f"wcrm-shift-checkin-{today_iso}") not in targets
+        assert ("EMPLOYEES", "wcrm-order-unclaimed-5m") in targets
+        assert ("E001", "wcrm-task-ungrabbed-5m") in targets
+        assert ("E003", "wcrm-task-ungrabbed-5m") in targets
+        assert ("E002", "wcrm-task-ungrabbed-5m") not in targets  # exempt approved leave
+        # Redaction hides _schedulerState from clients
+        assert "_schedulerState" not in sync._redact_store_for_actor(sync._store_cache, {"role": "ADMIN", "code": "ADMIN001"})
+
+        # Tick 2 at 08:07 IST (< 5 min): deduplicated cleanly (no duplicate check-in, order, or task alert)
+        pushed.clear()
+        await sync._run_notification_scheduler_tick(now_ist=datetime(2026, 12, 14, 8, 7, 0, tzinfo=sync.IST_TZ))
+        assert pushed == []
+
+        # Tick 3 at 08:11 IST (> 5 min): 5-min Order & Task repeat reminders fire again, Check-In does NOT repeat
+        await sync._run_notification_scheduler_tick(now_ist=datetime(2026, 12, 14, 8, 11, 0, tzinfo=sync.IST_TZ))
+        tags3 = [p["tag"] for p in pushed]
+        assert f"wcrm-shift-checkin-{today_iso}" not in tags3
+        assert "wcrm-order-unclaimed-5m" in tags3
+        assert "wcrm-task-ungrabbed-5m" in tags3
+
+        # Tick 4 at 20:05 IST (shiftEnd): Check-Out fires ONLY for ACTIVE E003; no 5-min order/task reminders after shiftEnd
+        pushed.clear()
+        await sync._run_notification_scheduler_tick(now_ist=datetime(2026, 12, 14, 20, 5, 0, tzinfo=sync.IST_TZ))
+        assert len(pushed) == 1
+        assert pushed[0]["target_code"] == "E003"
+        assert pushed[0]["tag"] == f"wcrm-shift-checkout-{today_iso}"
+
+        # Tick 5 at 22:30 IST (night): zero notifications
+        pushed.clear()
+        await sync._run_notification_scheduler_tick(now_ist=datetime(2026, 12, 14, 22, 30, 0, tzinfo=sync.IST_TZ))
+        assert pushed == []
+    finally:
+        sync._store_cache.clear()
+        sync._store_cache.update(orig_cache)

@@ -348,6 +348,7 @@ export interface TaskItem {
   evidenceNote?: string;
   evidenceFile?: string;
   evidenceFiles?: string[];
+  revisionRequested?: boolean;
   _updatedTimestamp?: number;
 }
 
@@ -1959,6 +1960,7 @@ export const submitTaskEvidenceInStore = (
       .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
       .slice(0, 5);
     task.status = "Submitted";
+    task.revisionRequested = false;
     task.evidenceNote = evidenceNote;
     task.evidenceFiles = filesArray.length > 0 ? filesArray : undefined;
     task.evidenceFile = filesArray[0];
@@ -1980,11 +1982,14 @@ export const reviewTaskInStore = (
   if (task) {
     if (action === "APPROVE" || action === "Approved") {
       task.status = "Completed";
+      task.revisionRequested = false;
     } else {
       task.status = "In Progress";
-      if (rejectReason) {
-        task.evidenceNote = `[REJECTED: ${rejectReason}] Previous note: ${task.evidenceNote || ""}`;
-      }
+      task.revisionRequested = true;
+      const reasonText = (rejectReason || "").trim();
+      task.evidenceNote = reasonText
+        ? `[REJECTED: ${reasonText}] Previous note: ${task.evidenceNote || ""}`
+        : `[REJECTED] Revision requested by Admin. Previous note: ${task.evidenceNote || ""}`;
     }
     task._updatedTimestamp = Date.now();
     saveCRMStore(store);

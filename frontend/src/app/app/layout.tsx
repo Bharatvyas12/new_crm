@@ -300,7 +300,10 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
         pendingTasks.some(
           (t) =>
             t.status === "In Progress" &&
-            (Boolean(t.evidenceNote?.includes("[REJECTED")) || Boolean(t.evidenceFile))
+            (Boolean(t.revisionRequested) ||
+              Boolean(t.evidenceNote?.includes("[REJECTED")) ||
+              Boolean(t.evidenceFile) ||
+              Boolean(t.evidenceFiles?.length))
         )
       );
 
@@ -392,12 +395,17 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
         );
       setHasPayrollAlert(payrollUnseen);
 
+      const todayLocalISO = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(
+        now.getDate()
+      ).padStart(2, "0")}`;
+
       if (needsShiftCheckIn) {
         if (canNotifyKey("checkin")) {
           sendSystemPhoneNotification(
             "⏰ Attendance Check-In Reminder",
             `Shift started at ${store.settings?.shiftStart || "09:00"}. Open app to check in.`,
-            "/app/attendance"
+            "/app/attendance",
+            `wcrm-shift-checkin-${todayLocalISO}`
           );
           markNotifiedKey("checkin");
         }
@@ -406,7 +414,8 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
           sendSystemPhoneNotification(
             "🏁 Shift Concluded - Check Out",
             `Shift ended at ${store.settings?.shiftEnd || "19:00"}. Please complete check out.`,
-            "/app"
+            "/app",
+            `wcrm-shift-checkout-${todayLocalISO}`
           );
           markNotifiedKey("checkout");
         }
@@ -416,7 +425,8 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
         sendSystemPhoneNotification(
           "📦 New Broadcast Orders Waiting!",
           `${poolOrders.length} order(s) waiting in open pool. Tap to claim!`,
-          "/app/orders"
+          "/app/orders",
+          "wcrm-order-unclaimed-5m"
         );
         markNotifiedKey("orders");
       }
@@ -425,7 +435,8 @@ export default function EmployeeLayout({ children }: { children: React.ReactNode
         sendSystemPhoneNotification(
           "📋 Pending Tasks Reminder",
           `You have ${pendingTasks.length} pending task(s) assigned. Tap to review.`,
-          "/app/tasks"
+          "/app/tasks",
+          "wcrm-task-ungrabbed-5m"
         );
         markNotifiedKey("tasks");
       }

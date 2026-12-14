@@ -782,13 +782,7 @@ export const pullStoreFromCloud = async (force: boolean = false, bypassThrottle:
           const currentTasks = payload.data.tasks || [];
           const prevTasks = prevStore.tasks || [];
 
-          const fireForegroundAlert = (title: string, body: string, url: string) => {
-            playNotificationTune();
-            sendSystemPhoneNotification(title, body, url);
-            try {
-              window.dispatchEvent(new CustomEvent("wcrm_live_toast", { detail: { title, body, url } }));
-            } catch {}
-          };
+          const alertsToFire: Array<{ title: string; body: string; url: string; tag?: string }> = [];
 
           let userObj: { employee_id?: string; id?: string; full_name?: string; name?: string; role?: string } | null = null;
           try {
@@ -850,42 +844,54 @@ export const pullStoreFromCloud = async (force: boolean = false, bypassThrottle:
             });
 
             if (newSubmittedTask) {
-              fireForegroundAlert(
-                `📋 Task Review Needed: ${newSubmittedTask.title || "Task"}`,
-                `Submitted by ${newSubmittedTask.assignee || "Staff"} with proof.`,
-                "/admin/tasks/review"
-              );
-            } else if (newPendingLeave) {
-              fireForegroundAlert(
-                `🗓️ Leave Application: ${newPendingLeave.employeeName || "Staff"}`,
-                `${newPendingLeave.leaveType || "Leave"} (${newPendingLeave.days || 1}d) pending review.`,
-                "/admin/leaves"
-              );
-            } else if (newPendingAdv) {
-              fireForegroundAlert(
-                `💰 Advance Request: ${newPendingAdv.employee || "Staff"}`,
-                `Requested ₹${newPendingAdv.amount || 0} advance.`,
-                "/admin/ledger/advances"
-              );
-            } else if (newPendingCorr) {
-              fireForegroundAlert(
-                `🕒 Correction Request: ${newPendingCorr.employee || "Staff"}`,
-                `Submitted for ${newPendingCorr.date || "shift"}.`,
-                "/admin/attendance/corrections"
-              );
-            } else if (newComplaintActivity) {
-              fireForegroundAlert(
-                `⚠️ Grievance Update: ${newComplaintActivity.subject || "Issue"}`,
-                `Activity from ${newComplaintActivity.raisedBy || "Staff"}.`,
-                "/admin/complaints"
-              );
-            } else if (newOrderUpdate) {
-              fireForegroundAlert(
-                `📦 Order ${newOrderUpdate.orderCode || "ORD"}: ${newOrderUpdate.status}`,
-                `Updated by ${newOrderUpdate.claimedBy || newOrderUpdate.driverName || "Staff"}.`,
-                "/admin/orders"
-              );
-            } else if (changedShiftKey) {
+              alertsToFire.push({
+                title: `📋 Task Review Needed: ${newSubmittedTask.title || "Task"}`,
+                body: `Submitted by ${newSubmittedTask.assignee || "Staff"} with proof.`,
+                url: "/admin/tasks/review",
+                tag: `wcrm-admin-task-${newSubmittedTask.id}`,
+              });
+            }
+            if (newPendingLeave) {
+              alertsToFire.push({
+                title: `🗓️ Leave Application: ${newPendingLeave.employeeName || "Staff"}`,
+                body: `${newPendingLeave.leaveType || "Leave"} (${newPendingLeave.days || 1}d) pending review.`,
+                url: "/admin/leaves",
+                tag: `wcrm-admin-leave-${newPendingLeave.id}`,
+              });
+            }
+            if (newPendingAdv) {
+              alertsToFire.push({
+                title: `💰 Advance Request: ${newPendingAdv.employee || "Staff"}`,
+                body: `Requested ₹${newPendingAdv.amount || 0} advance.`,
+                url: "/admin/ledger/advances",
+                tag: `wcrm-admin-adv-${newPendingAdv.id}`,
+              });
+            }
+            if (newPendingCorr) {
+              alertsToFire.push({
+                title: `🕒 Correction Request: ${newPendingCorr.employee || "Staff"}`,
+                body: `Submitted for ${newPendingCorr.date || "shift"}.`,
+                url: "/admin/attendance/corrections",
+                tag: `wcrm-admin-corr-${newPendingCorr.id}`,
+              });
+            }
+            if (newComplaintActivity) {
+              alertsToFire.push({
+                title: `⚠️ Grievance Update: ${newComplaintActivity.subject || "Issue"}`,
+                body: `Activity from ${newComplaintActivity.raisedBy || "Staff"}.`,
+                url: "/admin/complaints",
+                tag: `wcrm-admin-comp-${newComplaintActivity.id}`,
+              });
+            }
+            if (newOrderUpdate) {
+              alertsToFire.push({
+                title: `📦 Order ${newOrderUpdate.orderCode || "ORD"}: ${newOrderUpdate.status}`,
+                body: `Updated by ${newOrderUpdate.claimedBy || newOrderUpdate.driverName || "Staff"}.`,
+                url: "/admin/orders",
+                tag: `wcrm-admin-order-${newOrderUpdate.id}`,
+              });
+            }
+            if (changedShiftKey) {
               const sh = curShiftsObj[changedShiftKey];
               const label =
                 sh.shiftState === "COMPLETED"
@@ -893,11 +899,12 @@ export const pullStoreFromCloud = async (force: boolean = false, bypassThrottle:
                   : sh.shiftState === "ON_BREAK"
                   ? "☕ Break Started"
                   : "🟢 Shift Active";
-              fireForegroundAlert(
-                `${label}: ${sh.employeeName || changedShiftKey}`,
-                `Status updated (${sh.checkOutTime || sh.checkInTime || "now"}).`,
-                "/admin/attendance"
-              );
+              alertsToFire.push({
+                title: `${label}: ${sh.employeeName || changedShiftKey}`,
+                body: `Status updated (${sh.checkOutTime || sh.checkInTime || "now"}).`,
+                url: "/admin/attendance",
+                tag: `wcrm-admin-shift-${changedShiftKey}`,
+              });
             }
           } else {
             const prevOrderIds = new Set(prevOrders.map((o: any) => o.id));
@@ -948,54 +955,90 @@ export const pullStoreFromCloud = async (force: boolean = false, bypassThrottle:
 
             if (newBroadcasted.length > 0) {
               const top = newBroadcasted[0];
-              fireForegroundAlert(
-                `📦 New Order in Pool: ${top.orderCode || "ORD"}`,
-                `🚨 ${top.customerName || "Customer"} (${top.itemsCount || 1} items) ready in shop pool. Tap to claim!`,
-                "/app/orders"
-              );
+              alertsToFire.push({
+                title: `📦 New Order in Pool: ${top.orderCode || "ORD"}`,
+                body: `🚨 ${top.customerName || "Customer"} (${top.itemsCount || 1} items) ready in shop pool. Tap to claim!`,
+                url: "/app/orders",
+                tag: "wcrm-order-unclaimed-5m",
+              });
             } else if (newOrders.length > 0) {
-              fireForegroundAlert(
-                "📦 New Order in Store!",
-                `🚨 ${newOrders.length} new dispatch order(s) available. Tap to view.`,
-                "/app/orders"
-              );
-            } else if (myNewlyAssignedTask) {
-              fireForegroundAlert(
-                "📋 New Task Assigned to You!",
-                `⏰ ${myNewlyAssignedTask.title || "Task"} has been assigned to you. Tap to review.`,
-                "/app/tasks"
-              );
-            } else if (myRevisionTask) {
-              fireForegroundAlert(
-                `🔄 Task Revision Requested: ${myRevisionTask.title || "Task"}`,
-                "Management asked for updates on your submitted proof. Tap to inspect.",
-                "/app/tasks"
-              );
-            } else if (myLeaveDecision) {
-              fireForegroundAlert(
-                `🗓️ Leave ${myLeaveDecision.status}`,
-                `Your ${myLeaveDecision.leaveType || "leave"} request was ${String(myLeaveDecision.status).toLowerCase()}.`,
-                "/app/leaves"
-              );
-            } else if (myAdvDecision) {
-              fireForegroundAlert(
-                `💰 Advance ${myAdvDecision.status}`,
-                `Your ₹${myAdvDecision.amount || 0} advance request is ${myAdvDecision.status}.`,
-                "/app/payroll"
-              );
-            } else if (myCorrDecision) {
-              fireForegroundAlert(
-                `🕒 Time Correction ${myCorrDecision.status}`,
-                `Your request for ${myCorrDecision.date || "shift"} was ${String(myCorrDecision.status).toLowerCase()}.`,
-                "/app/attendance"
-              );
-            } else if (myCompUpdate) {
-              fireForegroundAlert(
-                `💬 Grievance Update: ${myCompUpdate.subject || "Ticket"}`,
-                `Management replied or updated status to ${myCompUpdate.status}.`,
-                "/app/complaints"
-              );
+              alertsToFire.push({
+                title: "📦 New Order in Store!",
+                body: `🚨 ${newOrders.length} new dispatch order(s) available. Tap to view.`,
+                url: "/app/orders",
+                tag: "wcrm-order-new",
+              });
             }
+            if (myNewlyAssignedTask) {
+              alertsToFire.push({
+                title: "📋 New Task Assigned to You!",
+                body: `⏰ ${myNewlyAssignedTask.title || "Task"} has been assigned to you. Tap to review.`,
+                url: "/app/tasks",
+                tag: "wcrm-task-ungrabbed-5m",
+              });
+            }
+            if (myRevisionTask) {
+              alertsToFire.push({
+                title: `🔄 Task Revision Requested: ${myRevisionTask.title || "Task"}`,
+                body: "Management asked for updates on your submitted proof. Tap to inspect.",
+                url: "/app/tasks",
+                tag: "wcrm-task-ungrabbed-5m",
+              });
+            }
+            if (myLeaveDecision) {
+              alertsToFire.push({
+                title: `🗓️ Leave ${myLeaveDecision.status}`,
+                body: `Your ${myLeaveDecision.leaveType || "leave"} request was ${String(myLeaveDecision.status).toLowerCase()}.`,
+                url: "/app/leaves",
+                tag: `wcrm-leave-${myLeaveDecision.id}`,
+              });
+            }
+            if (myAdvDecision) {
+              alertsToFire.push({
+                title: `💰 Advance ${myAdvDecision.status}`,
+                body: `Your ₹${myAdvDecision.amount || 0} advance request is ${myAdvDecision.status}.`,
+                url: "/app/payroll",
+                tag: `wcrm-adv-${myAdvDecision.id}`,
+              });
+            }
+            if (myCorrDecision) {
+              alertsToFire.push({
+                title: `🕒 Time Correction ${myCorrDecision.status}`,
+                body: `Your request for ${myCorrDecision.date || "shift"} was ${String(myCorrDecision.status).toLowerCase()}.`,
+                url: "/app/attendance",
+                tag: `wcrm-corr-${myCorrDecision.id}`,
+              });
+            }
+            if (myCompUpdate) {
+              alertsToFire.push({
+                title: `💬 Grievance Update: ${myCompUpdate.subject || "Ticket"}`,
+                body: `Management replied or updated status to ${myCompUpdate.status}.`,
+                url: "/app/complaints",
+                tag: `wcrm-comp-${myCompUpdate.id}`,
+              });
+            }
+          }
+
+          if (alertsToFire.length > 0) {
+            playNotificationTune();
+            alertsToFire.forEach((a) => {
+              void sendSystemPhoneNotification(a.title, a.body, a.url, a.tag, true);
+            });
+            const primary = alertsToFire[0];
+            try {
+              window.dispatchEvent(
+                new CustomEvent("wcrm_live_toast", {
+                  detail: {
+                    title: primary.title,
+                    body:
+                      alertsToFire.length > 1
+                        ? `${primary.body} (+${alertsToFire.length - 1} more alert)`
+                        : primary.body,
+                    url: primary.url,
+                  },
+                })
+              );
+            } catch {}
           }
         }
 

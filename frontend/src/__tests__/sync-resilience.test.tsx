@@ -3,8 +3,10 @@ import {
   STORAGE_KEY,
   checkInEmployeeInStore,
   rollbackRejectedShiftInStore,
+  reviewTaskInStore,
   getCRMStore,
 } from "@/lib/store";
+import * as phoneNotifications from "@/lib/phoneNotifications";
 import {
   pushStoreToCloud,
   pullStoreFromCloud,
@@ -321,5 +323,89 @@ describe("Employee -> Admin Cloud Sync Resilience", () => {
     expect(ok).toBe(false);
     expect(getLastPushError()?.status).toBe(401);
     expect(getLastPushError()?.message).toMatch(/sign in/i);
+  });
+
+  it("fires simultaneous foreground alerts without else-if suppression and stamps task revision cleanly", async () => {
+    localStorage.setItem(
+      "wcrm_user",
+      JSON.stringify({ id: "1", employee_id: "ADMIN001", name: "Admin", role: "ADMIN" })
+    );
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        employees: [{ id: "2", code: "E001", name: "Bharat", department: "Operations" }],
+        orders: [],
+        tasks: [
+          {
+            id: "tsk-rev",
+            title: "Bay Audit",
+            priority: "Normal",
+            status: "Submitted",
+            due: "Today",
+            assignee: "Bharat",
+            assigneeCode: "E001",
+            created: "Dec 14, 2026",
+          },
+        ],
+        leaves: [],
+      })
+    );
+
+    // Rejecting without explicit reason text still stamps [REJECTED] + revisionRequested=true
+    expect(reviewTaskInStore("tsk-rev", "REJECT")).toBe(true);
+    const reviewed = getCRMStore().tasks.find((t) => t.id === "tsk-rev");
+    expect(reviewed?.status).toBe("In Progress");
+    expect(reviewed?.revisionRequested).toBe(true);
+    expect(reviewed?.evidenceNote).toContain("[REJECTED]");
+
+    // Now test Admin poll receiving BOTH a Submitted task AND a PENDING leave in the same pull
+    const sendSpy = vi
+      .spyOn(phoneNotifications, "sendSystemPhoneNotification")
+      .mockResolvedValue(undefined);
+    const playSpy = vi
+      .spyOn(phoneNotifications, "playNotificationTune")
+      .mockImplementation(() => {});
+
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        version: 40,
+        updated_at: "2026-12-14T08:00:00Z",
+        data: {
+          employees: [{ id: "2", code: "E001", name: "Bharat", department: "Operations" }],
+          orders: [],
+          tasks: [
+            {
+              id: "tsk-sub-2",
+              title: "Bay Audit",
+              priority: "Normal",
+              status: "Submitted",
+              due: "Today",
+              assignee: "Bharat",
+              assigneeCode: "E001",
+              created: "Dec 14, 2026",
+              _updatedTimestamp: Date.now() + 5000,
+            },
+          ],
+          leaves: [
+            {
+              id: "lv-new",
+              employeeCode: "E001",
+              employeeName: "Bharat",
+              leaveType: "Casual Leave",
+              days: 1,
+              status: "PENDING",
+            },
+          ],
+          activeShifts: {},
+        },
+      }),
+    }) as unknown as typeof fetch;
+
+    await pullStoreFromCloud(true, true);
+    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect(sendSpy).toHaveBeenCalledTimes(2);
+    expect(sendSpy.mock.calls.map((c) => c[0]).join(" | ")).toMatch(/Task Review Needed.*Leave Application/);
   });
 });

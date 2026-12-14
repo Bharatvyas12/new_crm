@@ -26,6 +26,8 @@ _store_cache: Dict[str, Any] = {}
 _store_version: int = 1
 _store_updated_at: str = datetime.now(timezone.utc).isoformat()
 _push_subscriptions: Dict[str, Dict[str, Any]] = {}
+_pruned_push_endpoints: set[str] = set()
+_last_push_diagnostics: Dict[str, Any] = {"failed_details": [], "cleaned_count": 0}
 
 
 def _get_initial_clean_store() -> Dict[str, Any]:
@@ -811,10 +813,16 @@ async def load_store_from_postgres() -> bool:
 
                 subs = pg_data.get("_push_subscriptions")
                 if isinstance(subs, dict):
-                    merged_subs = {**subs, **_push_subscriptions}
+                    merged_subs = {
+                        k: v
+                        for k, v in {**subs, **_push_subscriptions}.items()
+                        if k not in _pruned_push_endpoints
+                    }
                     _push_subscriptions.clear()
                     _push_subscriptions.update(merged_subs)
                     _store_cache["_push_subscriptions"] = _push_subscriptions
+                if isinstance(pg_data.get("_schedulerState"), dict) and not _store_cache.get("_schedulerState"):
+                    _store_cache["_schedulerState"] = dict(pg_data["_schedulerState"])
                 _save_store_to_disk()
                 print(f"[Sync-Postgres] Successfully loaded and merged store v{_store_version} from database.")
                 return True
@@ -899,9 +907,17 @@ async def save_store_to_postgres() -> bool:
                     _store_cache.get("activeShifts", {})
                 )
                 merged_subs = {
-                    **(existing_data.get("_push_subscriptions") or {}),
-                    **(_store_cache.get("_push_subscriptions") or {}),
-                    **_push_subscriptions,
+                    k: v
+                    for k, v in {
+                        **(existing_data.get("_push_subscriptions") or {}),
+                        **(_store_cache.get("_push_subscriptions") or {}),
+                        **_push_subscriptions,
+                    }.items()
+                    if k not in _pruned_push_endpoints
+                }
+                merged_sched = {
+                    **(existing_data.get("_schedulerState") or {}),
+                    **(_store_cache.get("_schedulerState") or {}),
                 }
                 merged_payload = {
                     **existing_data,
@@ -921,6 +937,7 @@ async def save_store_to_postgres() -> bool:
                     "ledger": merged_ledger,
                     "auditLogs": merged_audits,
                     "_push_subscriptions": merged_subs,
+                    "_schedulerState": merged_sched,
                 }
                 record.version = max(record.version or 1, _store_version)
                 record.updated_at = _store_updated_at
@@ -1138,14 +1155,16 @@ async def subscribe_to_push(payload: PushSubscriptionPayload, request: Request):
         norm_code = actor["code"]
     if endpoint:
         async with _store_lock:
+            _pruned_push_endpoints.discard(endpoint)
             _push_subscriptions[endpoint] = {
                 "subscription": payload.subscription,
                 "employeeCode": norm_code,
                 "userAgent": payload.userAgent,
+                "consecutiveFailures": 0,
                 "subscribed_at": datetime.now(timezone.utc).isoformat(),
             }
             _store_cache["_push_subscriptions"] = _push_subscriptions
-            _save_store_to_disk()
+            await asyncio.to_thread(_save_store_to_disk)
             try:
                 await save_store_to_postgres()
             except Exception:
@@ -1175,6 +1194,8 @@ async def trigger_test_push(request: Request, payload: Optional[TestPushPayload]
         for item in list(_push_subscriptions.values())
         if isinstance(item, dict) and _target_matches_subscriber(item.get("employeeCode"), target_code)
     ]
+    _last_push_diagnostics["failed_details"] = []
+    _last_push_diagnostics["cleaned_count"] = 0
     sent = await dispatch_web_push_async(
         "🔔 Workforce CRM Alert!",
         "Live test alert! Push notification & sound are fully active on this device.",
@@ -1186,6 +1207,8 @@ async def trigger_test_push(request: Request, payload: Optional[TestPushPayload]
         "target": target_code or "ALL",
         "registered_subscribers": len(matching_subs),
         "sent_count": sent,
+        "cleaned_count": _last_push_diagnostics.get("cleaned_count", 0),
+        "failed_details": _last_push_diagnostics.get("failed_details", []),
     }
 
 
@@ -1215,22 +1238,41 @@ def _target_matches_subscriber(sub_code: Optional[str], target_code: Optional[st
         return True
     norm_target = str(target_code).strip().upper()
     norm_sub = str(sub_code or "ALL").strip().upper()
+    is_sub_admin = norm_sub in ("ADMIN", "ADMIN001") or norm_sub.startswith("ADMIN")
     if norm_target == "ADMIN":
-        return norm_sub in ("ADMIN", "ADMIN001") or norm_sub.startswith("ADMIN")
+        return is_sub_admin
+    if norm_target == "EMPLOYEES":
+        return not is_sub_admin
     if norm_sub == "ALL":
-        return norm_target != "ADMIN"
+        return True
     return norm_sub == norm_target
 
 
-async def dispatch_web_push_async(title: str, body: str, url: str = "/app", target_code: Optional[str] = None) -> int:
-    """Dispatches Web Push in thread pool and persists any purged 404/410 subscriptions to PostgreSQL."""
+async def dispatch_web_push_async(
+    title: str,
+    body: str,
+    url: str = "/app",
+    target_code: Optional[str] = None,
+    tag: Optional[str] = None,
+) -> int:
+    """Dispatches Web Push in thread pool and persists any purged permanent-failure subscriptions to PostgreSQL."""
     loop = asyncio.get_running_loop()
-    before_keys = set(_push_subscriptions.keys())
-    sent = await loop.run_in_executor(None, broadcast_web_push, title, body, url, target_code)
-    if set(_push_subscriptions.keys()) != before_keys:
+    sent, expired_endpoints, _ = await loop.run_in_executor(
+        None,
+        _broadcast_web_push_detailed,
+        title,
+        body,
+        url,
+        target_code,
+        tag,
+    )
+    if expired_endpoints:
         async with _store_lock:
+            for ep in expired_endpoints:
+                _pruned_push_endpoints.add(ep)
+                _push_subscriptions.pop(ep, None)
             _store_cache["_push_subscriptions"] = _push_subscriptions
-            _save_store_to_disk()
+            await asyncio.to_thread(_save_store_to_disk)
             try:
                 await save_store_to_postgres()
             except Exception as pg_err:
@@ -1238,29 +1280,46 @@ async def dispatch_web_push_async(title: str, body: str, url: str = "/app", targ
     return sent
 
 
-def broadcast_web_push(title: str, body: str, url: str = "/app", target_code: Optional[str] = None) -> int:
-    """Sends high-urgency background Web Push in parallel across devices even when app is closed/idle."""
+def broadcast_web_push(
+    title: str,
+    body: str,
+    url: str = "/app",
+    target_code: Optional[str] = None,
+    tag: Optional[str] = None,
+) -> int:
+    sent_count, _, _ = _broadcast_web_push_detailed(title, body, url, target_code, tag)
+    return sent_count
+
+
+def _broadcast_web_push_detailed(
+    title: str,
+    body: str,
+    url: str = "/app",
+    target_code: Optional[str] = None,
+    tag: Optional[str] = None,
+) -> tuple[int, list[str], list[Dict[str, Any]]]:
+    """Sends high-urgency background Web Push in parallel across devices and identifies stale endpoints."""
     global _push_subscriptions
     if isinstance(_store_cache.get("_push_subscriptions"), dict) and _store_cache["_push_subscriptions"]:
         for ep, sub_item in _store_cache["_push_subscriptions"].items():
-            if ep not in _push_subscriptions:
+            if ep not in _push_subscriptions and ep not in _pruned_push_endpoints:
                 _push_subscriptions[ep] = sub_item
 
     if not _push_subscriptions:
         print("[WebPush] No registered push subscriptions to send to.")
-        return 0
+        return 0, [], []
 
     try:
         from pywebpush import webpush, WebPushException
     except ImportError:
         print("[WebPush] pywebpush not installed in environment, push skipped")
-        return 0
+        return 0, [], []
 
     payload_data = json.dumps({
         "title": title,
         "body": body,
         "url": url,
-        "tag": f"wcrm-{int(time.time() * 1000)}",
+        "tag": tag or f"wcrm-{int(time.time() * 1000)}",
     })
 
     targets = [
@@ -1272,9 +1331,10 @@ def broadcast_web_push(title: str, body: str, url: str = "/app", target_code: Op
     ]
 
     if not targets:
-        return 0
+        return 0, [], []
 
     def _send_single(endpoint: str, item: Dict[str, Any]):
+        sub_emp = str(item.get("employeeCode") or "UNKNOWN")
         try:
             # Always pass a fresh dict(VAPID_CLAIMS) copy so pywebpush mutating aud/exp never corrupts subsequent calls
             webpush(
@@ -1286,36 +1346,53 @@ def broadcast_web_push(title: str, body: str, url: str = "/app", target_code: Op
                 headers={"Urgency": "high"},
                 timeout=5,
             )
-            return True, None
+            item["consecutiveFailures"] = 0
+            return True, None, None
         except WebPushException as ex:
             status = getattr(getattr(ex, "response", None), "status_code", None)
-            if status in (404, 410):
-                return False, endpoint
-            print(f"[WebPush] Failed for endpoint ({status}): {ex}")
-            return False, None
+            # Immediate prune on permanent push errors (400/403/404/410) or repeated 401 unauthorized token errors
+            if status in (400, 403, 404, 410):
+                print(f"[WebPush] Pruning permanent error subscription {sub_emp} (HTTP {status}): {ex}")
+                return False, endpoint, {"employeeCode": sub_emp, "status": status}
+            if status == 401:
+                fails = int(item.get("consecutiveFailures") or 0) + 1
+                item["consecutiveFailures"] = fails
+                print(f"[WebPush] 401 failure #{fails} for {sub_emp}: {ex}")
+                if fails >= 2:
+                    return False, endpoint, {"employeeCode": sub_emp, "status": status, "pruned": True}
+                return False, None, {"employeeCode": sub_emp, "status": status}
+            print(f"[WebPush] Failed for {sub_emp} ({status}): {ex}")
+            return False, None, {"employeeCode": sub_emp, "status": status or "error"}
         except Exception as e:
-            print(f"[WebPush] Error dispatching push: {e}")
-            return False, None
+            print(f"[WebPush] Error dispatching push for {sub_emp}: {e}")
+            return False, None, {"employeeCode": sub_emp, "status": "network_error"}
 
     sent_count = 0
-    expired_endpoints = []
+    expired_endpoints: list[str] = []
+    failed_details: list[Dict[str, Any]] = []
     futures = [_push_executor.submit(_send_single, ep, item) for ep, item in targets]
     for fut in as_completed(futures):
-        ok, expired_ep = fut.result()
+        ok, expired_ep, err_detail = fut.result()
         if ok:
             sent_count += 1
-        elif expired_ep:
-            expired_endpoints.append(expired_ep)
+        else:
+            if expired_ep:
+                expired_endpoints.append(expired_ep)
+            if err_detail:
+                failed_details.append(err_detail)
 
     for ep in expired_endpoints:
+        _pruned_push_endpoints.add(ep)
         _push_subscriptions.pop(ep, None)
 
     if expired_endpoints:
         _store_cache["_push_subscriptions"] = _push_subscriptions
         _save_store_to_disk()
 
+    _last_push_diagnostics["failed_details"] = failed_details
+    _last_push_diagnostics["cleaned_count"] = len(expired_endpoints)
     print(f"[WebPush] Dispatched push to {sent_count}/{len(targets)} device(s) (cleaned {len(expired_endpoints)} stale).")
-    return sent_count
+    return sent_count, expired_endpoints, failed_details
 
 
 
@@ -1411,9 +1488,10 @@ async def require_sync_admin(actor: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _redact_store_for_actor(store_data: Dict[str, Any], actor: Dict[str, Any]) -> Dict[str, Any]:
-    """Strips _push_subscriptions from all responses and redacts sensitive PII/financials for non-admins."""
+    """Strips internal push/scheduler state from all responses and redacts sensitive PII/financials for non-admins."""
     clean = dict(store_data or {})
     clean.pop("_push_subscriptions", None)
+    clean.pop("_schedulerState", None)
 
     is_admin = actor.get("role") == "ADMIN"
     caller_code = (actor.get("code") or "").strip().upper()
@@ -2042,6 +2120,7 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
             "auditLogs": _merge_audit_logs(_store_cache.get("auditLogs", []), incoming.get("auditLogs", [])),
             "deletedOrderIds": all_deleted_orders,
             "_push_subscriptions": _push_subscriptions,
+            "_schedulerState": dict(_store_cache.get("_schedulerState") or {}),
         }
         _reconcile_active_shifts_and_attendance(merged)
 
@@ -2090,7 +2169,7 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
             ):
                 admin_order_updates.append(ord_item)
 
-    # Trigger non-blocking BackgroundTasks Web Push for new broadcasted orders to ALL employees
+    # Trigger non-blocking BackgroundTasks Web Push for new broadcasted orders to EMPLOYEES only (no Admin spam)
     for n_ord in new_broadcasted_orders:
         code = n_ord.get("orderCode") or "New Order"
         cust = n_ord.get("customerName") or "Customer"
@@ -2100,6 +2179,7 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
             f"📦 New Order in Pool: {code}",
             f"{cust} • {cnt} item(s) available in shop pool. Tap to claim!",
             "/app/orders",
+            "EMPLOYEES",
         )
 
     # Trigger direct push if assigned to specific employee
@@ -2135,6 +2215,7 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
             "📦 New Order in Pool!",
             "A new wholesale order is available in the pool. Tap to view.",
             "/app/orders",
+            "EMPLOYEES",
         )
 
     # Attendance / Shift transitions: notify Admin on Check-In, Break Start/End, Check-Out
@@ -2602,7 +2683,7 @@ async def _request_on_demand_location_impl(payload: LocationRequestPayload, back
             and str(item.get("employeeCode") or "").strip().upper() == emp_code
         )
     background_tasks.add_task(
-        broadcast_web_push,
+        dispatch_web_push_async,
         "📍 Live Location Check Requested",
         "Admin requested your current GPS location. Tap to open app and confirm.",
         f"/app?locping={request_id}",
@@ -2764,3 +2845,278 @@ async def _get_employee_location_status_impl(emp_code: str):
         "lastKnownLocation": last_known,
         "activeSession": sess,
     }
+
+
+def _parse_hhmm(time_val: Any, default_h: int, default_m: int) -> tuple[int, int]:
+    raw = str(time_val or "").strip().upper()
+    if not raw:
+        return default_h, default_m
+    is_pm = "PM" in raw
+    is_am = "AM" in raw
+    clean = raw.replace("AM", "").replace("PM", "").strip()
+    if ":" in clean:
+        parts = clean.split(":", 1)
+        try:
+            h = int(parts[0].strip())
+            m = int("".join(ch for ch in parts[1] if ch.isdigit())[:2] or "0")
+            if is_pm and h < 12:
+                h += 12
+            elif is_am and h == 12:
+                h = 0
+            if 0 <= h <= 23 and 0 <= m <= 59:
+                return h, m
+        except ValueError:
+            pass
+    return default_h, default_m
+
+
+def _parse_store_date_val(date_val: Any):
+    raw = str(date_val or "").strip()
+    if not raw:
+        return None
+    for fmt in ("%Y-%m-%d", "%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d-%m-%Y", "%m/%d/%Y"):
+        try:
+            return datetime.strptime(raw[:20], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _is_employee_on_approved_leave(emp_code: str, emp_name: str, leaves: list, target_date) -> bool:
+    code_up = (emp_code or "").strip().upper()
+    name_low = (emp_name or "").strip().lower()
+    for lv in (leaves or []):
+        if not isinstance(lv, dict) or str(lv.get("status") or "").strip().upper() != "APPROVED":
+            continue
+        lv_code = str(lv.get("employeeCode") or "").strip().upper()
+        lv_name = str(lv.get("employeeName") or "").strip().lower()
+        if not ((code_up and lv_code == code_up) or (name_low and lv_name == name_low)):
+            continue
+        sd = _parse_store_date_val(lv.get("startDate"))
+        ed = _parse_store_date_val(lv.get("endDate")) or sd
+        if sd and ed and sd <= target_date <= ed:
+            return True
+    return False
+
+
+def _is_task_needing_action(task: Dict[str, Any]) -> bool:
+    if not isinstance(task, dict):
+        return False
+    status = str(task.get("status") or "").strip()
+    if status == "Assigned":
+        return True
+    if status == "In Progress":
+        note = str(task.get("evidenceNote") or "")
+        if "[REJECTED" in note or bool(task.get("revisionRequested")):
+            return True
+        if bool(task.get("evidenceFile")) or len(task.get("evidenceFiles") or []) > 0:
+            return True
+    return False
+
+
+async def _run_notification_scheduler_tick(now_ist: Optional[datetime] = None) -> list[Dict[str, Any]]:
+    """Evaluates IST shift Check-In/Out windows and 5-minute shop-hours Order/Task reminders."""
+    now_dt = now_ist or datetime.now(IST_TZ)
+    today_date = now_dt.date()
+    today_iso = now_dt.strftime("%Y-%m-%d")
+    today_str = now_dt.strftime("%b %d, %Y")
+    now_epoch = now_dt.timestamp()
+    now_mins = now_dt.hour * 60 + now_dt.minute
+
+    dispatches: list[Dict[str, Any]] = []
+    state_changed = False
+
+    async with _store_lock:
+        await _ensure_store_loaded()
+        settings_obj = _store_cache.get("settings") or {}
+        shift_start_str = str(settings_obj.get("shiftStart") or "08:00")
+        shift_end_str = str(settings_obj.get("shiftEnd") or "20:00")
+        sh_h, sh_m = _parse_hhmm(shift_start_str, 8, 0)
+        end_h, end_m = _parse_hhmm(shift_end_str, 20, 0)
+        start_mins = sh_h * 60 + sh_m
+        end_mins = end_h * 60 + end_m
+        if end_mins <= start_mins:
+            end_mins = 20 * 60
+
+        sched = _store_cache.setdefault("_schedulerState", {})
+        if not isinstance(sched, dict):
+            sched = {}
+            _store_cache["_schedulerState"] = sched
+        sent_flags = sched.setdefault("sentFlags", {})
+        if not isinstance(sent_flags, dict):
+            sent_flags = {}
+            sched["sentFlags"] = sent_flags
+        last_task_map = sched.setdefault("lastTaskReminderAt", {})
+        if not isinstance(last_task_map, dict):
+            last_task_map = {}
+            sched["lastTaskReminderAt"] = last_task_map
+
+        # Prune prior-day sentFlags to keep persisted store compact
+        for stale_key in [k for k in list(sent_flags.keys()) if today_iso not in k]:
+            sent_flags.pop(stale_key, None)
+            state_changed = True
+
+        employees = _store_cache.get("employees") or []
+        leaves = _store_cache.get("leaves") or []
+        active_shifts = _store_cache.get("activeShifts") or {}
+        attendance = _store_cache.get("attendance") or []
+        orders = _store_cache.get("orders") or []
+        tasks = _store_cache.get("tasks") or []
+
+        active_staff_map: Dict[str, Dict[str, Any]] = {}
+        approved_leave_codes: set[str] = set()
+        for emp in employees:
+            if not isinstance(emp, dict):
+                continue
+            emp_code = str(emp.get("code") or "").strip().upper()
+            emp_name = str(emp.get("name") or emp_code).strip()
+            emp_role = str(emp.get("role") or "").strip().upper()
+            if not emp_code or emp_role == "ADMIN" or emp_code.startswith("ADMIN"):
+                continue
+            if emp.get("isActive") is False or str(emp.get("status") or "Active").strip().lower() == "inactive":
+                continue
+            active_staff_map[emp_code] = emp
+            if _is_employee_on_approved_leave(emp_code, emp_name, leaves, today_date):
+                approved_leave_codes.add(emp_code)
+
+        # Build set of employees who already have an attendance entry today
+        today_att_codes: set[str] = set()
+        for att in attendance:
+            if not isinstance(att, dict):
+                continue
+            a_date = str(att.get("date") or "").strip()
+            if not (a_date == today_str or today_str in a_date or a_date == today_iso):
+                continue
+            a_ci = str(att.get("checkIn") or "").strip()
+            if a_ci and a_ci not in ("—", "-"):
+                a_code = str(att.get("employeeCode") or att.get("employeeId") or "").strip().upper()
+                if a_code:
+                    today_att_codes.add(a_code)
+
+        # 1. Shift Check-In & Check-Out Automatic Reminders
+        in_checkin_window = start_mins <= now_mins <= (start_mins + 15)
+        in_checkout_window = end_mins <= now_mins <= (end_mins + 30)
+
+        for emp_code, emp in active_staff_map.items():
+            if emp_code in approved_leave_codes:
+                continue
+            emp_name = str(emp.get("name") or emp_code).strip()
+            _, sh = _find_case_insensitive_dict_item(active_shifts, emp_code)
+            has_today_shift = bool(isinstance(sh, dict) and _is_shift_for_today_ist(sh, now_dt))
+            sh_state = str(sh.get("shiftState") or "").strip().upper() if has_today_shift else ""
+
+            if in_checkin_window and not has_today_shift and emp_code not in today_att_codes:
+                flag_key = f"checkin:{today_iso}:{emp_code}"
+                if flag_key not in sent_flags:
+                    sent_flags[flag_key] = now_epoch
+                    state_changed = True
+                    dispatches.append({
+                        "title": f"⏰ Shift Started ({shift_start_str}) — Please Check In",
+                        "body": f"Hi {emp_name}, shift timing has started. Tap to scan Shop QR / GPS & mark Check-In.",
+                        "url": "/app/attendance",
+                        "target_code": emp_code,
+                        "tag": f"wcrm-shift-checkin-{today_iso}",
+                    })
+
+            if in_checkout_window and has_today_shift and sh_state in ("ACTIVE", "ON_BREAK"):
+                flag_key = f"checkout:{today_iso}:{emp_code}"
+                if flag_key not in sent_flags:
+                    sent_flags[flag_key] = now_epoch
+                    state_changed = True
+                    dispatches.append({
+                        "title": f"🏁 Shift Time Completed ({shift_end_str}) — Check Out",
+                        "body": f"Hi {emp_name}, your shift has ended. Please open app and mark Check-Out now.",
+                        "url": "/app",
+                        "target_code": emp_code,
+                        "tag": f"wcrm-shift-checkout-{today_iso}",
+                    })
+
+        # 2. Strictly Shop-Hours Only 5-Minute Order & Task Reminders
+        in_shop_hours = start_mins <= now_mins < end_mins
+        if in_shop_hours:
+            unclaimed_orders = [
+                o for o in orders
+                if isinstance(o, dict) and not o.get("isDeleted") and o.get("status") == "Broadcasted"
+            ]
+            last_ord_at = float(sched.get("lastOrderReminderAt") or 0.0)
+            if unclaimed_orders and (now_epoch - last_ord_at >= 300):
+                sched["lastOrderReminderAt"] = now_epoch
+                state_changed = True
+                top_ord = unclaimed_orders[0]
+                dispatches.append({
+                    "title": f"📦 {len(unclaimed_orders)} Order(s) Waiting in Pool!",
+                    "body": f"{top_ord.get('orderCode') or 'Order'} ({top_ord.get('customerName') or 'Customer'}) is still unclaimed. Tap to grab order now.",
+                    "url": "/app/orders",
+                    "target_code": "EMPLOYEES",
+                    "tag": "wcrm-order-unclaimed-5m",
+                })
+
+            grouped_tasks: Dict[str, list[Dict[str, Any]]] = {}
+            for tsk in tasks:
+                if not _is_task_needing_action(tsk):
+                    continue
+                t_code = str(tsk.get("assigneeCode") or "").strip().upper()
+                t_name = str(tsk.get("assignee") or "").strip().lower()
+                if not t_code or t_code == "ALL" or t_name in ("all", "all employees"):
+                    grouped_tasks.setdefault("EMPLOYEES", []).append(tsk)
+                elif t_code in active_staff_map and t_code not in approved_leave_codes:
+                    grouped_tasks.setdefault(t_code, []).append(tsk)
+
+            for grp_target, grp_list in grouped_tasks.items():
+                last_t_at = float(last_task_map.get(grp_target) or 0.0)
+                if now_epoch - last_t_at >= 300:
+                    last_task_map[grp_target] = now_epoch
+                    state_changed = True
+                    rev_cnt = sum(
+                        1 for t in grp_list
+                        if str(t.get("status") or "") == "In Progress"
+                    )
+                    top_title = str(grp_list[0].get("title") or "Task")
+                    title = (
+                        f"🔄 Revision & Task Alert ({len(grp_list)} Pending)"
+                        if rev_cnt > 0
+                        else f"📋 {len(grp_list)} Ungrabbed Task(s) Pending"
+                    )
+                    dispatches.append({
+                        "title": title,
+                        "body": f'"{top_title}" needs action (Start / Resubmit Proof). Tap Tasks to open.',
+                        "url": "/app/tasks",
+                        "target_code": grp_target,
+                        "tag": "wcrm-task-ungrabbed-5m",
+                    })
+
+        if state_changed:
+            await asyncio.to_thread(_save_store_to_disk)
+            try:
+                await save_store_to_postgres()
+            except Exception as exc:
+                print(f"[Scheduler] Persist state note: {exc}")
+
+    if dispatches:
+        await asyncio.gather(
+            *[
+                dispatch_web_push_async(
+                    d["title"],
+                    d["body"],
+                    d["url"],
+                    d["target_code"],
+                    tag=d["tag"],
+                )
+                for d in dispatches
+            ],
+            return_exceptions=True,
+        )
+    return dispatches
+
+
+async def notification_scheduler_loop() -> None:
+    """24x7 IST background ticker firing Shift Check-In/Out and 5-minute shop-hours reminders."""
+    await asyncio.sleep(15)
+    while True:
+        try:
+            await _run_notification_scheduler_tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[Scheduler] Tick error: {exc}")
+        await asyncio.sleep(60)

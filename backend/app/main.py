@@ -45,14 +45,25 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[Startup] DB initialization note: {e}")
 
-    # Load persistent store from PostgreSQL
+    # Load persistent store from PostgreSQL & start 24x7 IST notification scheduler
+    scheduler_task = None
     try:
-        from app.routers.sync import load_store_from_postgres
+        from app.routers.sync import load_store_from_postgres, notification_scheduler_loop
+        import asyncio
         await load_store_from_postgres()
+        scheduler_task = asyncio.create_task(notification_scheduler_loop())
     except Exception as e:
         print(f"[Startup] Sync store load note: {e}")
 
-    yield
+    try:
+        yield
+    finally:
+        if scheduler_task is not None:
+            scheduler_task.cancel()
+            try:
+                await scheduler_task
+            except BaseException:
+                pass
 
 
 def create_app() -> FastAPI:

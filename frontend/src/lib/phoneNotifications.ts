@@ -11,29 +11,44 @@ const DIRECT_RENDER_URL = "https://new-crm-c339.onrender.com/api/v1";
  * Unlocks AudioContext on user gesture (required by iOS Safari and Android Chrome)
  */
 export const unlockAudio = () => {
-  if (typeof window === "undefined" || isAudioUnlocked) return;
+  if (typeof window === "undefined") return;
+  if (isAudioUnlocked && sharedAudioCtx?.state === "running") return;
   try {
     const AudioContextClass = window.AudioContext || (window as AudioWindow).webkitAudioContext;
     if (!AudioContextClass) return;
     if (!sharedAudioCtx) sharedAudioCtx = new AudioContextClass();
-    if (sharedAudioCtx.state === "suspended") {
-      sharedAudioCtx.resume();
+    if (sharedAudioCtx.state === "running") {
+      isAudioUnlocked = true;
+      return;
     }
-    isAudioUnlocked = true;
-    console.log("[Audio] AudioContext unlocked successfully");
+    if (sharedAudioCtx.state === "suspended") {
+      void sharedAudioCtx
+        .resume()
+        .then(() => {
+          if (sharedAudioCtx?.state === "running") {
+            isAudioUnlocked = true;
+            console.log("[Audio] AudioContext unlocked successfully");
+          }
+        })
+        .catch((err) => {
+          console.debug("[Audio] Resume retry needed on next gesture:", err);
+        });
+    }
   } catch (e) {
     console.warn("[Audio] Unlock error:", e);
   }
 };
 
-// Auto-bind user gesture listeners to unlock sound seamlessly
+// Auto-bind user gesture listeners until AudioContext genuinely enters "running" state
 if (typeof window !== "undefined") {
   const unlockEvents = ["touchstart", "touchend", "mousedown", "click", "keydown"];
   const handleInteraction = () => {
     unlockAudio();
-    unlockEvents.forEach((ev) => window.removeEventListener(ev, handleInteraction));
+    if (isAudioUnlocked && sharedAudioCtx?.state === "running") {
+      unlockEvents.forEach((ev) => window.removeEventListener(ev, handleInteraction));
+    }
   };
-  unlockEvents.forEach((ev) => window.addEventListener(ev, handleInteraction, { once: true, passive: true }));
+  unlockEvents.forEach((ev) => window.addEventListener(ev, handleInteraction, { passive: true }));
 }
 
 /**
@@ -344,10 +359,14 @@ export const isNotificationPermissionGranted = (): boolean => {
 export const sendSystemPhoneNotification = async (
   title: string,
   body: string,
-  url: string = "/app"
+  url: string = "/app",
+  tag?: string,
+  skipAudio: boolean = false
 ) => {
-  // 1. Always play the sound tune
-  playNotificationTune();
+  // 1. Play sound tune unless caller already played chime in a batch
+  if (!skipAudio) {
+    playNotificationTune();
+  }
 
   // 2. Hardware vibration (if phone hardware supports vibration)
   if (typeof navigator !== "undefined" && navigator.vibrate) {
@@ -355,6 +374,8 @@ export const sendSystemPhoneNotification = async (
       navigator.vibrate([200, 100, 200, 100, 300]);
     } catch {}
   }
+
+  const resolvedTag = tag || "crm-alert-" + Date.now();
 
   // 3. Operating System Notification via Service Worker (shows in notification shade even when app in background)
   if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
@@ -368,7 +389,7 @@ export const sendSystemPhoneNotification = async (
             badge: "/icon-192.png",
             data: { url },
             vibrate: [200, 100, 200, 100, 300],
-            tag: "crm-alert-" + Date.now(),
+            tag: resolvedTag,
             renotify: true,
           } as NotificationOptions & { vibrate?: number[]; renotify?: boolean });
           return;
@@ -379,7 +400,7 @@ export const sendSystemPhoneNotification = async (
       new Notification(title, {
         body,
         icon: "/icon-192.png",
-        tag: "crm-alert-" + Date.now(),
+        tag: resolvedTag,
       });
     } catch (e) {
       console.warn("[PhoneNotification] System notification dispatch note:", e);
