@@ -9,6 +9,7 @@ import {
   checkInEmployeeInStore,
   rollbackRejectedShiftInStore,
   isValidShopQrToken,
+  parseLedgerDateToMs,
   AttendanceRecord,
   CorrectionItem,
 } from "@/lib/store";
@@ -36,6 +37,27 @@ function formatMonthLabel(key: string, lang: string): string {
   });
 }
 
+function getAttendanceSortMs(r: AttendanceRecord): number {
+  const dateMs = parseLedgerDateToMs(r.date);
+  const idMatch = String(r.id || "").match(/(\d{10,13})/);
+  const idMs = idMatch ? Number(idMatch[1]) : 0;
+  // Normalize dateMs to midnight local + active-shift boost (+12h so open shift always tops same day)
+  const isOpen = !r.checkOut || r.checkOut === "—" || r.checkOut.trim() === "";
+  if (dateMs > 0) {
+    return dateMs + (isOpen ? 43_200_000 : 0) + (idMs % 86_400_000);
+  }
+  return idMs;
+}
+
+function getCorrectionSortMs(c: CorrectionItem): number {
+  const subMs = parseLedgerDateToMs(c.submittedAt);
+  if (subMs > 0) return subMs;
+  const dMs = parseLedgerDateToMs(c.date);
+  if (dMs > 0) return dMs;
+  const idMatch = String(c.id || "").match(/(\d{10,13})/);
+  return idMatch ? Number(idMatch[1]) : 0;
+}
+
 export default function EmployeeAttendancePage() {
   const { user } = useAuth();
   const { lang } = useLanguage();
@@ -58,18 +80,22 @@ export default function EmployeeAttendancePage() {
       setDepartment(profile.department);
     }
 
-    const myRecords = (store.attendance || []).filter(
-      (a) =>
-        (employeeCode && (a.employeeCode || "").trim().toUpperCase() === employeeCode) ||
-        (!employeeCode && empName && (a.employeeName || "").trim().toLowerCase() === empName)
-    );
+    const myRecords = (store.attendance || [])
+      .filter(
+        (a) =>
+          (employeeCode && (a.employeeCode || "").trim().toUpperCase() === employeeCode) ||
+          (!employeeCode && empName && (a.employeeName || "").trim().toLowerCase() === empName)
+      )
+      .sort((a, b) => getAttendanceSortMs(b) - getAttendanceSortMs(a));
     setRecords(myRecords);
 
-    const myCorrections = (store.corrections || []).filter(
-      (c) =>
-        (employeeCode && (c.code || "").trim().toUpperCase() === employeeCode) ||
-        (!employeeCode && empName && (c.employee || "").trim().toLowerCase() === empName)
-    );
+    const myCorrections = (store.corrections || [])
+      .filter(
+        (c) =>
+          (employeeCode && (c.code || "").trim().toUpperCase() === employeeCode) ||
+          (!employeeCode && empName && (c.employee || "").trim().toLowerCase() === empName)
+      )
+      .sort((a, b) => getCorrectionSortMs(b) - getCorrectionSortMs(a));
     setCorrections(myCorrections);
   }, [employeeCode, empName]);
 

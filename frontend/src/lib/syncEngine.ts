@@ -85,7 +85,7 @@ let pollingTimer: NodeJS.Timeout | null = null;
 let lastKnownUpdatedAt = "";
 let isCloudOnline = true;
 
-const DIRECT_RENDER_URL = "https://new-crm-c339.onrender.com/api/v1";
+export const DIRECT_RENDER_URL = "https://new-crm-c339.onrender.com/api/v1";
 
 export const getApiBaseUrl = (): string => {
   // When running locally in development, route to local FastAPI backend

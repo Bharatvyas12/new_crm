@@ -21,7 +21,22 @@ import {
   Clock,
 } from "lucide-react";
 import Link from "next/link";
-import { getCRMStore, saveCRMStore, LedgerEntry, EmployeeItem } from "@/lib/store";
+import {
+  getCRMStore,
+  addLedgerEntryInStore,
+  computeEmployeeUnifiedAdvanceDue,
+  getLedgerEntrySortMs,
+  isLedgerCreditType,
+  parseLedgerDateToMs,
+  LedgerEntry,
+  EmployeeItem,
+} from "@/lib/store";
+import { pushStoreToCloud } from "@/lib/syncEngine";
+
+const getTodayLocalISO = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
 
 export default function LedgerPage() {
   const [entries, setEntries] = useState<LedgerEntry[]>([]);
@@ -41,6 +56,7 @@ export default function LedgerPage() {
     paymentMode: "Cash" as LedgerEntry["paymentMode"],
     referenceNo: "",
     description: "",
+    asOfDate: getTodayLocalISO(),
   });
 
   const loadData = () => {
@@ -76,27 +92,35 @@ export default function LedgerPage() {
   const handlePostEntry = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newEntry.amount || Number(newEntry.amount) <= 0) {
-      alert("Please enter a valid amount");
+      showToast("⚠️ Please enter a valid positive amount.");
       return;
     }
     if (!newEntry.description.trim()) {
-      alert("Please enter description or reason");
+      showToast("⚠️ Please enter a description or reason.");
       return;
     }
 
     const amt = Number(newEntry.amount);
-    const isCredit =
-      newEntry.type === "SALARY_CREDIT" ||
-      newEntry.type === "BONUS_INCENTIVE" ||
-      newEntry.type === "ADVANCE_REPAYMENT" ||
-      newEntry.type === "EXPENSE_REIMBURSEMENT";
+    const todayIso = getTodayLocalISO();
+    const isHistoricalDate = Boolean(newEntry.asOfDate && newEntry.asOfDate !== todayIso);
+    const parsedAsOfMs = newEntry.asOfDate ? parseLedgerDateToMs(newEntry.asOfDate) : 0;
+    const timestampMs = isHistoricalDate && parsedAsOfMs > 0 ? parsedAsOfMs : Date.now();
 
-    const lastEmployeeEntry = entries.find((en) => en.employeeCode === newEntry.employeeCode);
-    const previousBalance = lastEmployeeEntry ? lastEmployeeEntry.runningBalance : 0;
-    const newBalance = isCredit ? previousBalance + amt : previousBalance - amt;
+    const displayDate = isHistoricalDate && parsedAsOfMs > 0
+      ? new Date(parsedAsOfMs).toLocaleDateString("en-US", {
+          month: "short",
+          day: "2-digit",
+          year: "numeric",
+        })
+      : new Date().toLocaleDateString("en-US", {
+          month: "short",
+          day: "2-digit",
+          year: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+        });
 
-    const entry: LedgerEntry = {
-      id: `led-${Date.now()}`,
+    const entry = addLedgerEntryInStore({
       employeeName: newEntry.employeeName,
       employeeCode: newEntry.employeeCode,
       type: newEntry.type,
@@ -104,22 +128,13 @@ export default function LedgerPage() {
       paymentMode: newEntry.paymentMode,
       referenceNo: newEntry.referenceNo.trim() || `TXN-${Math.random().toString(36).substring(2, 7).toUpperCase()}`,
       description: newEntry.description.trim(),
-      date: new Date().toLocaleDateString("en-US", {
-        month: "short",
-        day: "2-digit",
-        year: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
-      runningBalance: newBalance,
-    };
+      date: displayDate,
+      timestampMs,
+    });
 
-    const store = getCRMStore();
-    store.ledger = [entry, ...store.ledger];
-    saveCRMStore(store);
-
+    void pushStoreToCloud(getCRMStore());
     setShowPostModal(false);
-    showToast(`Ledger entry posted: ₹${amt.toLocaleString()} (${entry.type}) for ${entry.employeeName}!`);
+    showToast(`✓ Ledger entry posted: ₹${amt.toLocaleString()} (${entry.type}) for ${entry.employeeName}!`);
 
     setNewEntry({
       employeeName: employees[0]?.name || "",
@@ -129,45 +144,59 @@ export default function LedgerPage() {
       paymentMode: "Cash",
       referenceNo: "",
       description: "",
+      asOfDate: getTodayLocalISO(),
     });
   };
 
-  // KPIs
-  const totalAdvances = entries
-    .filter((e) => e.type === "ADVANCE_DISBURSEMENT")
-    .reduce((acc, curr) => acc + curr.amount, 0);
-
-  const totalRepayments = entries
-    .filter((e) => e.type === "ADVANCE_REPAYMENT")
-    .reduce((acc, curr) => acc + curr.amount, 0);
-
-  const netOutstandingAdvances = totalAdvances - totalRepayments;
+  // KPIs (including Opening Advance Balance + legacy Disbursed advances)
+  const storeSnapshot = typeof window !== "undefined" ? getCRMStore() : null;
+  const netOutstandingAdvances = storeSnapshot
+    ? employees.reduce((sum, emp) => sum + computeEmployeeUnifiedAdvanceDue(storeSnapshot, emp.code), 0)
+    : 0;
+  const selectedEmployeeAdvanceDue =
+    storeSnapshot && employeeFilter !== "ALL"
+      ? computeEmployeeUnifiedAdvanceDue(storeSnapshot, employeeFilter)
+      : null;
 
   const totalSalariesPaid = entries
-    .filter((e) => e.type === "SALARY_CREDIT")
+    .filter((e) => e.type === "SALARY_CREDIT" || e.type === "OPENING_SALARY_PAYABLE")
     .reduce((acc, curr) => acc + curr.amount, 0);
 
   const totalBonuses = entries
     .filter((e) => e.type === "BONUS_INCENTIVE")
     .reduce((acc, curr) => acc + curr.amount, 0);
 
-  const filteredEntries = entries.filter((e) => {
-    if (typeFilter !== "ALL" && e.type !== typeFilter) return false;
-    if (employeeFilter !== "ALL" && e.employeeCode !== employeeFilter) return false;
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      const match =
-        e.employeeName.toLowerCase().includes(q) ||
-        e.employeeCode.toLowerCase().includes(q) ||
-        e.description.toLowerCase().includes(q) ||
-        (e.referenceNo && e.referenceNo.toLowerCase().includes(q));
-      if (!match) return false;
-    }
-    return true;
-  });
+  const filteredEntries = entries
+    .filter((e) => {
+      if (typeFilter !== "ALL" && e.type !== typeFilter) return false;
+      if (employeeFilter !== "ALL" && e.employeeCode !== employeeFilter) return false;
+      if (searchQuery) {
+        const q = searchQuery.toLowerCase();
+        const match =
+          e.employeeName.toLowerCase().includes(q) ||
+          e.employeeCode.toLowerCase().includes(q) ||
+          e.description.toLowerCase().includes(q) ||
+          (e.referenceNo && e.referenceNo.toLowerCase().includes(q));
+        if (!match) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => getLedgerEntrySortMs(b) - getLedgerEntrySortMs(a));
 
   const getEntryBadge = (type: LedgerEntry["type"]) => {
     switch (type) {
+      case "OPENING_ADVANCE_BALANCE":
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-orange-50 text-orange-800 border border-orange-200">
+            <ArrowDownLeft className="w-3 h-3 text-orange-600" /> Opening Advance
+          </span>
+        );
+      case "OPENING_SALARY_PAYABLE":
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+            <ArrowUpRight className="w-3 h-3 text-emerald-600" /> Opening Payable
+          </span>
+        );
       case "ADVANCE_DISBURSEMENT":
         return (
           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-50 text-amber-800 border border-amber-200">
@@ -225,7 +254,7 @@ export default function LedgerPage() {
             Post and track employee advances, repayments, incentive bonuses, and salary credits.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Link
             href="/admin/ledger/advances"
             className="flex items-center gap-2 px-4 py-2.5 border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-bold transition-colors"
@@ -233,7 +262,29 @@ export default function LedgerPage() {
             <span>Review Pending Advances →</span>
           </Link>
           <button
-            onClick={() => setShowPostModal(true)}
+            type="button"
+            onClick={() => {
+              setNewEntry((prev) => ({
+                ...prev,
+                type: "OPENING_ADVANCE_BALANCE",
+                description: prev.description || "Opening Advance Balance (Carried Forward)",
+              }));
+              setShowPostModal(true);
+            }}
+            className="flex items-center justify-center gap-1.5 px-4 py-2.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold shadow-2xs transition-colors cursor-pointer"
+          >
+            <Clock size={15} />
+            <span>Set Opening Balance</span>
+          </button>
+          <button
+            onClick={() => {
+              setNewEntry((prev) => ({
+                ...prev,
+                type: "ADVANCE_DISBURSEMENT",
+                description: "",
+              }));
+              setShowPostModal(true);
+            }}
             className="flex items-center justify-center gap-2 px-5 py-2.5 bg-[#1a73e8] hover:bg-blue-700 text-white rounded-xl text-sm font-semibold shadow-xs transition-colors cursor-pointer"
           >
             <Plus size={18} />
@@ -332,11 +383,14 @@ export default function LedgerPage() {
               className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm text-slate-800 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 font-medium"
             >
               <option value="ALL">All Transaction Types</option>
-              <option value="ADVANCE_DISBURSEMENT">Advance Given</option>
-              <option value="ADVANCE_REPAYMENT">Advance Repaid</option>
-              <option value="SALARY_CREDIT">Salary Payout</option>
-              <option value="BONUS_INCENTIVE">Bonus / Incentive</option>
-              <option value="DEDUCTION_PENALTY">Deduction / Fine</option>
+              <option value="OPENING_ADVANCE_BALANCE">Opening Advance Balance (-)</option>
+              <option value="OPENING_SALARY_PAYABLE">Opening Salary Payable (+)</option>
+              <option value="ADVANCE_DISBURSEMENT">Advance Given (-)</option>
+              <option value="ADVANCE_REPAYMENT">Advance Repaid (+)</option>
+              <option value="SALARY_CREDIT">Salary Payout (+)</option>
+              <option value="BONUS_INCENTIVE">Bonus / Incentive (+)</option>
+              <option value="DEDUCTION_PENALTY">Deduction / Fine (-)</option>
+              <option value="EXPENSE_REIMBURSEMENT">Reimbursement (+)</option>
             </select>
           </div>
 
@@ -369,6 +423,16 @@ export default function LedgerPage() {
             </button>
           </div>
         </div>
+        {selectedEmployeeAdvanceDue !== null && (
+          <div className="mt-3 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-slate-600">
+              Unified Advance Due for <span className="text-slate-900 font-bold">{employeeFilter}</span>:
+            </span>
+            <span className="px-3 py-1 rounded-full font-mono font-bold bg-amber-50 text-amber-800 border border-amber-200">
+              ₹{selectedEmployeeAdvanceDue.toLocaleString()} Pending Recovery
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Double-Entry Ledger Table */}
@@ -389,7 +453,7 @@ export default function LedgerPage() {
             </thead>
             <tbody className="divide-y divide-slate-100 font-medium">
               {filteredEntries.map((e) => {
-                const isDebit = e.type === "ADVANCE_DISBURSEMENT" || e.type === "DEDUCTION_PENALTY";
+                const isDebit = !isLedgerCreditType(e.type);
                 return (
                   <tr key={e.id} className="hover:bg-blue-50/30 transition-colors">
                     <td className="py-3.5 px-5 text-slate-600 font-mono text-xs whitespace-nowrap">
@@ -491,6 +555,8 @@ export default function LedgerPage() {
                   }
                   className="w-full bg-blue-50/50 border border-blue-200 rounded-xl px-3 py-2 text-sm text-slate-900 font-bold focus:bg-white"
                 >
+                  <option value="OPENING_ADVANCE_BALANCE">Opening Advance Balance (Purana advance employee par baaki hai)</option>
+                  <option value="OPENING_SALARY_PAYABLE">Opening Salary Payable (Company par staff ka purana hisaab baaki hai)</option>
                   <option value="ADVANCE_DISBURSEMENT">Advance Disbursement (Cash given to staff)</option>
                   <option value="ADVANCE_REPAYMENT">Advance Repayment (Staff repaid advance)</option>
                   <option value="BONUS_INCENTIVE">Bonus / Performance Incentive</option>
@@ -498,6 +564,16 @@ export default function LedgerPage() {
                   <option value="DEDUCTION_PENALTY">Deduction / Fine / Penalty</option>
                   <option value="EXPENSE_REIMBURSEMENT">Expense Reimbursement (Fuel / Travel)</option>
                 </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-slate-700">As-of Date (Back-date for Opening Balance)</label>
+                <input
+                  type="date"
+                  value={newEntry.asOfDate}
+                  onChange={(e) => setNewEntry({ ...newEntry, asOfDate: e.target.value })}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm text-slate-900 font-mono focus:bg-white"
+                />
               </div>
 
               <div className="grid grid-cols-2 gap-4">

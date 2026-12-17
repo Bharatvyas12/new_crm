@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 from app.config import settings
 
@@ -2518,6 +2518,170 @@ async def reset_cloud_store(request: Request):
             "status": "ok",
             "version": _store_version,
             "updated_at": _store_updated_at,
+            "data": _redact_store_for_actor(_store_cache, actor),
+        }
+
+
+@router.get("/backup")
+async def export_full_backup(request: Request):
+    """Exports the complete cloud CRM store snapshot as a downloadable JSON backup (Admin only)."""
+    await require_sync_admin(await get_sync_actor(request))
+    async with _store_lock:
+        await _ensure_store_loaded()
+        backup_data = json.loads(json.dumps(_store_cache or {}))
+        for transient_key in ("_push_subscriptions", "_deadPushEndpoints", "_schedulerState"):
+            backup_data.pop(transient_key, None)
+
+        counts = {
+            "employees": len(backup_data.get("employees") or []),
+            "attendance": len(backup_data.get("attendance") or []),
+            "orders": len(backup_data.get("orders") or []),
+            "tasks": len(backup_data.get("tasks") or []),
+            "leaves": len(backup_data.get("leaves") or []),
+            "advances": len(backup_data.get("advances") or []),
+            "ledger": len(backup_data.get("ledger") or []),
+            "complaints": len(backup_data.get("complaints") or []),
+            "corrections": len(backup_data.get("corrections") or []),
+            "auditLogs": len(backup_data.get("auditLogs") or []),
+        }
+        now_utc = datetime.now(timezone.utc)
+        now_ist = datetime.now(IST_TZ)
+        envelope = {
+            "backupSchemaVersion": 1,
+            "exportedAt": now_utc.isoformat(),
+            "storeVersion": _store_version,
+            "shopName": str((backup_data.get("settings") or {}).get("shopName") or "Mahesh Enterprises"),
+            "counts": counts,
+            "data": backup_data,
+        }
+        filename = f"wcrm-full-backup-{now_ist.strftime('%Y-%m-%d')}.json"
+        return Response(
+            content=json.dumps(envelope, indent=2),
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+
+class RestoreBackupPayload(BaseModel):
+    data: Dict[str, Any]
+    backupSchemaVersion: Optional[int] = 1
+    confirmPhrase: Optional[str] = "RESTORE"
+
+
+@router.post("/restore")
+async def restore_full_backup(payload: RestoreBackupPayload, request: Request):
+    """Validates and restores a full JSON backup with automatic pre-restore DB snapshot (Admin only)."""
+    global _store_cache, _store_version, _store_updated_at
+    actor = await require_sync_admin(await get_sync_actor(request))
+
+    if (payload.confirmPhrase or "").strip().upper() != "RESTORE":
+        raise HTTPException(status_code=400, detail="Confirmation phrase 'RESTORE' is required")
+
+    incoming_data = payload.data
+    if not isinstance(incoming_data, dict):
+        raise HTTPException(status_code=400, detail="Invalid backup payload: 'data' object is required")
+    if not isinstance(incoming_data.get("settings"), dict) or not isinstance(incoming_data.get("employees"), list) or len(incoming_data.get("employees") or []) == 0:
+        raise HTTPException(status_code=400, detail="Invalid backup payload: 'settings' dict and non-empty 'employees' list are required")
+
+    required_list_keys = ("attendance", "orders", "tasks", "ledger", "advances")
+    for k in required_list_keys:
+        if k not in incoming_data or not isinstance(incoming_data.get(k), list):
+            raise HTTPException(status_code=400, detail=f"Invalid backup payload: '{k}' list is required")
+
+    async with _store_lock:
+        await _ensure_store_loaded()
+        pre_restore_copy = json.loads(json.dumps(_store_cache or {}))
+        now_iso = datetime.now(timezone.utc).isoformat()
+        now_ist = datetime.now(IST_TZ)
+
+        # Preserve active push subscriptions, dead endpoint cache & scheduler state across restore
+        preserved_subs = dict(_push_subscriptions)
+        preserved_dead = _prune_dead_endpoints_map(_store_cache.get("_deadPushEndpoints") or {})
+        preserved_sched = dict(_store_cache.get("_schedulerState") or {})
+
+        baseline = _get_initial_clean_store()
+        restored = {
+            **baseline,
+            **json.loads(json.dumps(incoming_data)),
+            "_push_subscriptions": preserved_subs,
+            "_deadPushEndpoints": preserved_dead,
+            "_schedulerState": preserved_sched,
+        }
+        restored["orders"] = _sanitize_orders(restored.get("orders") or [])
+
+        # Append audit trail entry recording Admin restore
+        existing_audits = restored.get("auditLogs") if isinstance(restored.get("auditLogs"), list) else []
+        audit_entry = {
+            "id": f"aud-restore-{int(time.time() * 1000)}",
+            "action": "ADMIN_BACKUP_RESTORED",
+            "entityType": "SYSTEM_BACKUP",
+            "entityId": "default",
+            "actor": actor.get("code") or "ADMIN",
+            "actorRole": "ADMIN",
+            "summary": f"Full CRM backup restored by {actor.get('code') or 'ADMIN'} ({len(restored.get('employees') or [])} staff, {len(restored.get('ledger') or [])} ledger entries)",
+            "timestamp": now_ist.strftime("%b %d, %Y %I:%M %p"),
+            "createdAt": now_iso,
+        }
+        restored["auditLogs"] = _merge_audit_logs(existing_audits, [audit_entry])
+
+        _store_cache = restored
+        _store_version += 1
+        _store_updated_at = now_iso
+
+        # Save pre-restore safety snapshot + overwrite live 'default' row atomically in DB
+        try:
+            from app.database import AsyncSessionLocal, CloudSyncStore
+            from sqlalchemy import select
+
+            async with AsyncSessionLocal() as session:
+                snap_res = await session.execute(select(CloudSyncStore).where(CloudSyncStore.id == "pre_restore_snapshot"))
+                snap_row = snap_res.scalar_one_or_none()
+                if not snap_row:
+                    snap_row = CloudSyncStore(
+                        id="pre_restore_snapshot",
+                        version=_store_version - 1,
+                        updated_at=now_iso,
+                        data=pre_restore_copy,
+                    )
+                    session.add(snap_row)
+                else:
+                    snap_row.version = _store_version - 1
+                    snap_row.updated_at = now_iso
+                    snap_row.data = pre_restore_copy
+
+                def_res = await session.execute(select(CloudSyncStore).where(CloudSyncStore.id == "default"))
+                def_row = def_res.scalar_one_or_none()
+                if not def_row:
+                    def_row = CloudSyncStore(
+                        id="default",
+                        version=_store_version,
+                        updated_at=_store_updated_at,
+                        data=restored,
+                    )
+                    session.add(def_row)
+                else:
+                    def_row.version = _store_version
+                    def_row.updated_at = _store_updated_at
+                    def_row.data = restored
+
+                await session.commit()
+        except Exception as db_exc:
+            print(f"[BackupRestore] DB snapshot/restore note: {db_exc}")
+
+        await asyncio.to_thread(_save_store_to_disk)
+
+        return {
+            "status": "ok",
+            "version": _store_version,
+            "updated_at": _store_updated_at,
+            "restoredCounts": {
+                "employees": len(restored.get("employees") or []),
+                "attendance": len(restored.get("attendance") or []),
+                "orders": len(restored.get("orders") or []),
+                "tasks": len(restored.get("tasks") or []),
+                "ledger": len(restored.get("ledger") or []),
+                "advances": len(restored.get("advances") or []),
+            },
             "data": _redact_store_for_actor(_store_cache, actor),
         }
 

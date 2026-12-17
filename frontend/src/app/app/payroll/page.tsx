@@ -19,6 +19,10 @@ import {
   getCRMStore,
   subscribeToCRMStore,
   applyAdvanceInStore,
+  computeEmployeeUnifiedAdvanceDue,
+  getLedgerEntrySortMs,
+  isLedgerCreditType,
+  parseLedgerDateToMs,
   AdvanceRequest,
   LedgerEntry,
   EmployeeItem,
@@ -59,14 +63,18 @@ export default function EmployeePayrollPage() {
       );
       setEmployee(foundEmp || null);
 
-      const advs = (store.advances || []).filter(
-        (a) => (a.code || "").trim().toUpperCase() === empCode
-      );
+      const advs = (store.advances || [])
+        .filter((a) => (a.code || "").trim().toUpperCase() === empCode)
+        .sort((a, b) => {
+          const tB = Number(b._updatedTimestamp) || parseLedgerDateToMs(b.disbursedAt || b.requestedAt);
+          const tA = Number(a._updatedTimestamp) || parseLedgerDateToMs(a.disbursedAt || a.requestedAt);
+          return tB - tA;
+        });
       setMyAdvances(advs);
 
-      const led = (store.ledger || []).filter(
-        (l) => (l.employeeCode || "").trim().toUpperCase() === empCode
-      );
+      const led = (store.ledger || [])
+        .filter((l) => (l.employeeCode || "").trim().toUpperCase() === empCode)
+        .sort((a, b) => getLedgerEntrySortMs(b) - getLedgerEntrySortMs(a));
       setMyLedger(led);
 
       const now = new Date();
@@ -97,9 +105,9 @@ export default function EmployeePayrollPage() {
   const baseSalary = employee?.baseSalary || 0;
   const totalPayableDays = workedStats.fullDays + workedStats.halfDays * 0.5 + workedStats.partialDays * 0.25;
   const estimatedGross = Math.round((baseSalary / 30) * Math.min(30, totalPayableDays));
-  const outstandingAdvances = myAdvances
-    .filter((a) => a.status === "Disbursed")
-    .reduce((sum, a) => sum + (a.outstanding || 0), 0);
+  const storeForDue = typeof window !== "undefined" ? getCRMStore() : null;
+  const outstandingAdvances = storeForDue && empCode ? computeEmployeeUnifiedAdvanceDue(storeForDue, empCode) : 0;
+  const netLedgerBalance = myLedger.length > 0 ? myLedger[0].runningBalance : 0;
 
   const handleAdvanceSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -270,9 +278,22 @@ export default function EmployeePayrollPage() {
 
       {/* Personal Ledger Entries */}
       <div className="bg-white border border-slate-200 rounded-3xl p-4 sm:p-5 space-y-3 shadow-xs">
-        <h2 className="text-sm font-bold text-slate-900">
-          {lang === "hi" ? "मेरा व्यक्तिगत खाता (Ledger)" : "My Personal Ledger"}
-        </h2>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-bold text-slate-900">
+            {lang === "hi" ? "मेरा व्यक्तिगत खाता (Ledger)" : "My Personal Ledger"}
+          </h2>
+          {myLedger.length > 0 && (
+            <span
+              className={`px-2.5 py-1 rounded-full text-[11px] font-mono font-bold border ${
+                netLedgerBalance >= 0
+                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                  : "bg-amber-50 text-amber-800 border-amber-200"
+              }`}
+            >
+              {lang === "hi" ? "नेट बैलेंस:" : "Net Bal:"} ₹{netLedgerBalance.toLocaleString()}
+            </span>
+          )}
+        </div>
         {myLedger.length === 0 ? (
           <p className="text-xs text-slate-400 text-center py-6">
             {lang === "hi" ? "कोई खाता लेनदेन दर्ज नहीं है।" : "No ledger transactions recorded yet."}
@@ -280,7 +301,21 @@ export default function EmployeePayrollPage() {
         ) : (
           <div className="space-y-2">
             {myLedger.map((entry) => {
-              const isCredit = entry.type.includes("CREDIT") || entry.type.includes("BONUS") || entry.type.includes("REIMBURSEMENT");
+              const isCredit = isLedgerCreditType(entry.type);
+              const typeLabel =
+                entry.type === "OPENING_ADVANCE_BALANCE"
+                  ? lang === "hi"
+                    ? "प्रारंभिक अग्रिम बकाया (Opening Advance)"
+                    : "Opening Advance Balance"
+                  : entry.type === "OPENING_SALARY_PAYABLE"
+                  ? lang === "hi"
+                    ? "प्रारंभिक बकाया वेतन (Opening Payable)"
+                    : "Opening Salary Payable"
+                  : entry.type === "ADVANCE_REPAYMENT"
+                  ? lang === "hi"
+                    ? "अग्रिम कटौती/भुगतान (Repayment)"
+                    : "Advance Repaid"
+                  : null;
               return (
                 <div
                   key={entry.id}
@@ -296,7 +331,9 @@ export default function EmployeePayrollPage() {
                     </div>
                     <div className="min-w-0">
                       <p className="text-xs font-bold text-slate-900 truncate">{entry.description}</p>
-                      <p className="text-[10px] text-slate-400 font-mono">{entry.date} • {entry.paymentMode}</p>
+                      <p className="text-[10px] text-slate-400 font-mono">
+                        {typeLabel ? `${typeLabel} • ` : ""}{entry.date} • {entry.paymentMode}
+                      </p>
                     </div>
                   </div>
                   <div className="text-right shrink-0 tabular-nums">

@@ -26,6 +26,8 @@ import {
   getCRMStore,
   subscribeToCRMStore,
   addLedgerEntryInStore,
+  computeEmployeeUnifiedAdvanceDue,
+  parseLedgerDateToMs,
   CRMStoreData,
   Employee,
 } from "@/lib/store";
@@ -49,42 +51,84 @@ export interface EmployeeSalaryRecord {
   status: "CALCULATED" | "APPROVED" | "PAID";
 }
 
-function getDaysInMonthFromStr(monthStr: string): number {
+function getMonthOptionsList(): string[] {
+  const options: string[] = [];
+  const now = new Date();
+  for (let i = 0; i < 6; i++) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const label = d.toLocaleDateString("en-US", { month: "long", year: "numeric" });
+    options.push(i === 0 ? `${label} (Live Current)` : label);
+  }
+  return options;
+}
+
+function toPayrollMonthKey(monthStr: string): string {
+  const clean = monthStr.replace(/\(.*?\)/g, "").trim();
+  const iso = clean.match(/^(\d{4})-(\d{2})/);
+  if (iso) return `${iso[1]}-${iso[2]}`;
   const months: Record<string, number> = {
-    january: 31, february: 28, march: 31, april: 30, may: 31, june: 30,
-    july: 31, august: 31, september: 30, october: 31, november: 30, december: 31
+    january: 1, february: 2, march: 3, april: 4, may: 5, june: 6,
+    july: 7, august: 8, september: 9, october: 10, november: 11, december: 12,
+    jan: 1, feb: 2, mar: 3, apr: 4, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
   };
-  const lower = monthStr.toLowerCase();
-  for (const [m, days] of Object.entries(months)) {
-    if (lower.includes(m)) return days;
+  const lower = clean.toLowerCase();
+  const yearMatch = lower.match(/\b(20\d{2})\b/);
+  const year = yearMatch ? Number(yearMatch[1]) : new Date().getFullYear();
+  for (const [m, idx] of Object.entries(months)) {
+    if (lower.includes(m)) {
+      return `${year}-${String(idx).padStart(2, "0")}`;
+    }
+  }
+  const cur = new Date();
+  return `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function getDaysInMonthFromStr(monthStr: string): number {
+  const key = toPayrollMonthKey(monthStr);
+  const [y, m] = key.split("-").map(Number);
+  if (y && m) {
+    return new Date(y, m, 0).getDate();
   }
   return 30;
 }
 
+function getRecordMonthKey(rawDate?: string): string {
+  if (!rawDate) return "";
+  const iso = rawDate.trim().match(/^(\d{4})-(\d{2})/);
+  if (iso) return `${iso[1]}-${iso[2]}`;
+  const ms = parseLedgerDateToMs(rawDate);
+  if (ms > 0) {
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+  }
+  return "";
+}
+
 function computeLivePayrollRecords(store: CRMStoreData, currentMonthStr: string): EmployeeSalaryRecord[] {
-  // Operational staff
   const staff = (store.employees || []).filter(
     (e) => e && e.code && !e.code.includes("ADMIN") && e.department !== "Management"
   );
 
   const requiredHours = Number(store.settings?.requiredDailyHours) || 10;
   const totalDaysInMonth = getDaysInMonthFromStr(currentMonthStr);
+  const targetMonthKey = toPayrollMonthKey(currentMonthStr);
+  const now = new Date();
+  const currentMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
 
   return staff.map((emp) => {
     const empCode = (emp.code || "").trim().toUpperCase();
     const empName = (emp.name || "").trim().toLowerCase();
 
-    // 1. Attendance calculation from store for this employee
+    // 1. Attendance calculation strictly filtered to selectedMonth
     const empAttendance = (store.attendance || []).filter((a) => {
       if (!a) return false;
       const code = (a.employeeCode || (a as any).employeeId || "").trim().toUpperCase();
       const name = (a.employeeName || "").trim().toLowerCase();
-      return (empCode && code === empCode) || (empName && name === empName);
+      const matchesEmp = (empCode && code === empCode) || (empName && name === empName);
+      if (!matchesEmp) return false;
+      return getRecordMonthKey(a.date) === targetMonthKey;
     });
 
-    // Calculate worked days:
-    // If worked hours >= requiredDailyHours, counts as 1 full day
-    // If worked hours >= requiredDailyHours / 2, counts as 0.5 day
     let workedDays = 0;
     empAttendance.forEach((a) => {
       const worked = Number(a.workedHours) || 0;
@@ -97,37 +141,41 @@ function computeLivePayrollRecords(store: CRMStoreData, currentMonthStr: string)
       }
     });
 
-    // Check if active today and not yet logged in store.attendance
-    const shift = store.activeShifts ? store.activeShifts[emp.code] : undefined;
-    const isWorkingToday = shift && (shift.shiftState === "ACTIVE" || shift.shiftState === "ON_BREAK" || shift.shiftState === "COMPLETED");
-    if (isWorkingToday && !empAttendance.some((r) => r.date === shift.date)) {
-      const workedSecs = shift.checkInTimestamp
-        ? Math.floor(((shift.checkOutTimestamp || Date.now()) - shift.checkInTimestamp) / 1000) - (shift.totalBreakSeconds || 0)
-        : 0;
-      const workedHrs = workedSecs / 3600;
-      if (workedHrs >= requiredHours) {
-        workedDays += 1;
-      } else if (workedHrs >= requiredHours / 2) {
-        workedDays += 0.5;
-      } else if (workedHrs > 0) {
-        workedDays += Number((workedHrs / requiredHours).toFixed(1));
+    // Include live today's unlogged active shift ONLY when viewing current calendar month
+    if (targetMonthKey === currentMonthKey) {
+      const shift = store.activeShifts ? store.activeShifts[emp.code] : undefined;
+      const isWorkingToday =
+        shift &&
+        getRecordMonthKey(shift.date) === targetMonthKey &&
+        (shift.shiftState === "ACTIVE" || shift.shiftState === "ON_BREAK" || shift.shiftState === "COMPLETED");
+      if (isWorkingToday && !empAttendance.some((r) => r.date === shift.date)) {
+        const workedSecs = shift.checkInTimestamp
+          ? Math.floor(((shift.checkOutTimestamp || Date.now()) - shift.checkInTimestamp) / 1000) - (shift.totalBreakSeconds || 0)
+          : 0;
+        const workedHrs = workedSecs / 3600;
+        if (workedHrs >= requiredHours) {
+          workedDays += 1;
+        } else if (workedHrs >= requiredHours / 2) {
+          workedDays += 0.5;
+        } else if (workedHrs > 0) {
+          workedDays += Number((workedHrs / requiredHours).toFixed(1));
+        }
       }
     }
 
     const baseSalary = Number(emp.baseSalary) || 0;
     const dailyRate = totalDaysInMonth > 0 ? Math.round(baseSalary / totalDaysInMonth) : 0;
-
-    // Earned salary strictly based on worked days. Overtime is completely excluded.
     const earnedSalary = Math.round(workedDays * dailyRate);
 
-    // Advance recovery auto-deduction
-    const empAdvances = (store.advances || []).filter(
-      (adv) => (adv.code || adv.employeeId || "").trim().toUpperCase() === empCode && adv.status === "Disbursed"
+    const alreadyPaidThisMonth = (store.ledger || []).some(
+      (l) =>
+        (l.employeeCode || "").trim().toUpperCase() === empCode &&
+        l.type === "SALARY_CREDIT" &&
+        (l.payrollMonthKey === targetMonthKey || l.description.includes(currentMonthStr))
     );
-    const advanceDeduction = empAdvances
-      .filter((adv) => adv.mode === "SALARY_DEDUCTION")
-      .reduce((sum, adv) => sum + (Number(adv.amount) || 0), 0);
 
+    const unifiedDue = computeEmployeeUnifiedAdvanceDue(store, empCode);
+    const advanceDeduction = alreadyPaidThisMonth ? 0 : Math.min(earnedSalary, unifiedDue);
     const netPay = Math.max(0, earnedSalary - advanceDeduction);
 
     return {
@@ -146,13 +194,14 @@ function computeLivePayrollRecords(store: CRMStoreData, currentMonthStr: string)
       bankAccount: emp.bankAccount || "—",
       ifsc: emp.bankIfsc || "—",
       upiId: emp.upiId || "",
-      status: "CALCULATED",
+      status: alreadyPaidThisMonth ? "PAID" : "CALCULATED",
     };
   });
 }
 
 export default function PayrollPage() {
-  const [selectedMonth, setSelectedMonth] = useState("October 2026 (Live Current)");
+  const monthOptions = getMonthOptionsList();
+  const [selectedMonth, setSelectedMonth] = useState(monthOptions[0]);
   const [records, setRecords] = useState<EmployeeSalaryRecord[]>([]);
   const [payrollStatus, setPayrollStatus] = useState<"DRAFT" | "APPROVED" | "PAID">("DRAFT");
   const [viewingPayslip, setViewingPayslip] = useState<EmployeeSalaryRecord | null>(null);
@@ -162,6 +211,11 @@ export default function PayrollPage() {
     const store = getCRMStore();
     const liveRecords = computeLivePayrollRecords(store, selectedMonth);
     setRecords(liveRecords);
+    if (liveRecords.length > 0 && liveRecords.every((r) => r.status === "PAID")) {
+      setPayrollStatus("PAID");
+    } else {
+      setPayrollStatus((prev) => (prev === "APPROVED" ? "APPROVED" : "DRAFT"));
+    }
   };
 
   useEffect(() => {
@@ -182,17 +236,29 @@ export default function PayrollPage() {
   };
 
   const handleApprovePayroll = () => {
+    if (payrollStatus === "PAID") return;
     setPayrollStatus("APPROVED");
-    setRecords((prev) => prev.map((r) => ({ ...r, status: "APPROVED" })));
+    setRecords((prev) => prev.map((r) => ({ ...r, status: r.status === "PAID" ? "PAID" : "APPROVED" })));
     showToast("✓ Payroll approved! Ready for payout disbursement.");
   };
 
   const handleDisbursePayroll = () => {
-    setPayrollStatus("PAID");
-    const now = new Date().toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
+    const monthKey = toPayrollMonthKey(selectedMonth);
+    const store = getCRMStore();
+    const alreadyDisbursed = (store.ledger || []).some(
+      (l) => l.type === "SALARY_CREDIT" && (l.payrollMonthKey === monthKey || l.description.includes(selectedMonth))
+    );
+    if (alreadyDisbursed) {
+      showToast(`⚠️ Payroll for ${selectedMonth} is already disbursed — duplicate payout blocked.`);
+      setPayrollStatus("PAID");
+      return;
+    }
 
-    // Auto-record real entries into store ledger
+    const now = new Date().toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
+    const nowMs = Date.now();
+
     records.forEach((rec) => {
+      if (rec.status === "PAID") return;
       addLedgerEntryInStore({
         employeeName: rec.name,
         employeeCode: rec.code,
@@ -201,11 +267,28 @@ export default function PayrollPage() {
         paymentMode: "Bank Transfer",
         description: `Monthly Salary Disbursed for ${selectedMonth} (Net ₹${rec.netPay.toLocaleString()})`,
         date: now,
+        timestampMs: nowMs,
+        payrollMonthKey: monthKey,
       });
+
+      if (rec.advanceDeduction > 0) {
+        addLedgerEntryInStore({
+          employeeName: rec.name,
+          employeeCode: rec.code,
+          type: "ADVANCE_REPAYMENT",
+          amount: rec.advanceDeduction,
+          paymentMode: "Salary Deduction",
+          description: `Advance recovered from ${selectedMonth} salary`,
+          date: now,
+          timestampMs: nowMs + 1,
+          payrollMonthKey: monthKey,
+        });
+      }
     });
 
+    setPayrollStatus("PAID");
     setRecords((prev) => prev.map((r) => ({ ...r, status: "PAID" })));
-    showToast(`✓ ₹${records.reduce((a, b) => a + b.netPay, 0).toLocaleString()} disbursed and auto-posted to Ledger!`);
+    showToast(`✓ ₹${records.reduce((a, b) => a + b.netPay, 0).toLocaleString()} disbursed & advances settled in Ledger!`);
   };
 
   // CSV Export for Accountant / Banker
@@ -331,14 +414,16 @@ export default function PayrollPage() {
               onChange={(e) => setSelectedMonth(e.target.value)}
               className="text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-slate-700 focus:outline-none"
             >
-              <option value="October 2026 (Live Current)">Oct 2026 (Live - 31 Days)</option>
-              <option value="September 2026">Sep 2026 (30 Days)</option>
-              <option value="August 2026">Aug 2026 (31 Days)</option>
+              {monthOptions.map((opt) => (
+                <option key={opt} value={opt}>
+                  {opt} ({getDaysInMonthFromStr(opt)} Days)
+                </option>
+              ))}
             </select>
           </div>
           <div className="text-base font-bold text-slate-900 mt-2 flex items-center gap-2">
             <Calendar className="w-4 h-4 text-blue-600" />
-            {selectedMonth.split(" ")[0]} 2026
+            {selectedMonth.replace(/\s*\(.*?\)/g, "")}
           </div>
           <div className="text-[11px] text-slate-400 mt-1">{records.length} Active Staff Enrolled</div>
         </div>

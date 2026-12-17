@@ -33,6 +33,7 @@ import {
 import {
   getCRMStore,
   saveCRMStore,
+  addLedgerEntryInStore,
   subscribeToCRMStore,
   clearActiveSessionInStore,
   EmployeeItem,
@@ -245,6 +246,7 @@ export default function EmployeesPage() {
     type: "Full Time",
     initialPassword: "Emp@2026",
     baseSalary: "28000",
+    openingAdvance: "",
     bankAccount: "",
     bankIfsc: "",
     upiId: "",
@@ -293,6 +295,22 @@ export default function EmployeesPage() {
     const updatedEmployees = [item, ...(store.employees || []).filter((e) => e.code !== item.code)];
     store.employees = updatedEmployees;
     saveCRMStore(store);
+
+    const openAdv = Number(newEmployee.openingAdvance) || 0;
+    if (openAdv > 0) {
+      addLedgerEntryInStore({
+        employeeCode: item.code,
+        employeeName: item.name,
+        type: "OPENING_ADVANCE_BALANCE",
+        amount: openAdv,
+        paymentMode: "Cash",
+        referenceNo: `OPN-${item.code}`,
+        description: "Opening Advance Balance on Onboarding (Carried Forward)",
+        date: item.joined,
+        timestampMs: Date.now(),
+      });
+    }
+
     setEmployees(updatedEmployees);
     setShowAddModal(false);
     showToast(`✓ Employee "${item.name}" (${item.code}) registered & synced to cloud! Password: "${item.initialPassword}"`);
@@ -306,6 +324,7 @@ export default function EmployeesPage() {
       type: "Full Time",
       initialPassword: "Emp@2026",
       baseSalary: "28000",
+      openingAdvance: "",
       bankAccount: "",
       bankIfsc: "",
       upiId: "",
@@ -865,6 +884,21 @@ export default function EmployeesPage() {
                     className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 font-mono font-medium"
                   />
                 </div>
+              </div>
+
+              {/* Optional Opening Advance Balance */}
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-slate-700">
+                  Initial Opening Advance Balance (₹, Optional)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  placeholder="0 (if existing staff has prior advance due)"
+                  value={newEmployee.openingAdvance}
+                  onChange={(e) => setNewEmployee({ ...newEmployee, openingAdvance: e.target.value })}
+                  className="w-full bg-amber-50/50 border border-amber-200 rounded-xl px-3 py-2 text-sm text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 font-mono font-medium"
+                />
               </div>
 
               {/* Password notice */}

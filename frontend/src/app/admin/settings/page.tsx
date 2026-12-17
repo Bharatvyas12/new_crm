@@ -15,12 +15,17 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Download,
+  Upload,
+  Database,
 } from "lucide-react";
 import {
   getCRMStore,
   updateShopSettingsInStore,
   resetCRMStoreToClean,
   subscribeToCRMStore,
+  computeEmployeeUnifiedAdvanceDue,
+  getLedgerEntrySortMs,
   ShopSettings,
 } from "@/lib/store";
 import { useToast } from "@/lib/providers/toast-provider";
@@ -59,6 +64,17 @@ export default function SettingsPage() {
   const [confirmModal, setConfirmModal] = useState<"SAVE" | "RESET_SANDBOX" | "RESET_CLOUD" | null>(null);
   const [showAdvancedRules, setShowAdvancedRules] = useState(true);
   const [autoExcessDeduction, setAutoExcessDeduction] = useState(true);
+  const [isDownloadingBackup, setIsDownloadingBackup] = useState(false);
+  const [isRestoringBackup, setIsRestoringBackup] = useState(false);
+  const [restorePreview, setRestorePreview] = useState<{
+    fileName: string;
+    exportedAt?: string;
+    shopName?: string;
+    counts: Record<string, number>;
+    data: Record<string, unknown>;
+  } | null>(null);
+  const [restorePhrase, setRestorePhrase] = useState("");
+  const backupFileInputRef = React.useRef<HTMLInputElement>(null);
 
   const markDirty = (field: string) => {
     setDirtyFields((prev) => {
@@ -229,6 +245,150 @@ export default function SettingsPage() {
     }
   };
 
+  const handleDownloadFullBackup = async () => {
+    setIsDownloadingBackup(true);
+    try {
+      const { getApiBaseUrl, getSyncToken, DIRECT_RENDER_URL } = await import("@/lib/syncEngine");
+      const token = getSyncToken();
+      if (!token) {
+        showToast("⚠️ Sync session expired — please sign in as Admin first.", { type: "error" });
+        return;
+      }
+      const headers = { "X-Sync-Token": token };
+      let res = await fetch(`${getApiBaseUrl()}/sync/backup`, { headers, cache: "no-store" }).catch(() => null);
+      if ((!res || res.status >= 502) && DIRECT_RENDER_URL) {
+        res = await fetch(`${DIRECT_RENDER_URL}/sync/backup`, { headers, cache: "no-store" }).catch(() => null);
+      }
+      if (!res || !res.ok) {
+        const errBody = await res?.json().catch(() => ({}));
+        showToast(`⚠️ Backup download failed: ${errBody?.detail || res?.statusText || "Network error"}`, {
+          type: "error",
+        });
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const d = new Date();
+      const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      a.href = url;
+      a.download = `wcrm-full-backup-${dateStr}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast("✓ Full CRM Cloud Backup (.json) downloaded!");
+    } finally {
+      setIsDownloadingBackup(false);
+    }
+  };
+
+  const handleExportAccountantCSV = () => {
+    const store = getCRMStore();
+    const staff = (store.employees || []).filter(
+      (e) => e && e.code && !e.code.includes("ADMIN") && e.department !== "Management"
+    );
+    const lines: string[] = [];
+    lines.push("SECTION,Code,Name,Type/Mode,Date,Description,Amount,RunningBalanceOrAdvanceDue");
+    staff.forEach((emp) => {
+      const empLedger = (store.ledger || [])
+        .filter((l) => (l.employeeCode || "").trim().toUpperCase() === (emp.code || "").trim().toUpperCase())
+        .sort((a, b) => getLedgerEntrySortMs(b) - getLedgerEntrySortMs(a));
+      const closingBal = empLedger.length > 0 ? empLedger[0].runningBalance : 0;
+      const advDue = computeEmployeeUnifiedAdvanceDue(store, emp.code);
+      lines.push(
+        `SUMMARY,"${emp.code}","${emp.name}","Base ₹${emp.baseSalary || 0}","Today","Unified Advance Due ₹${advDue}",${advDue},${closingBal}`
+      );
+    });
+    const sortedLedger = [...(store.ledger || [])].sort((a, b) => getLedgerEntrySortMs(b) - getLedgerEntrySortMs(a));
+    sortedLedger.forEach((l) => {
+      const descSafe = String(l.description || "").replace(/"/g, '""');
+      lines.push(
+        `LEDGER,"${l.employeeCode}","${l.employeeName}","${l.type} (${l.paymentMode})","${l.date}","${descSafe}",${l.amount},${l.runningBalance}`
+      );
+    });
+    const csvContent = "data:text/csv;charset=utf-8," + lines.join("\n");
+    const link = document.createElement("a");
+    link.href = encodeURI(csvContent);
+    const d = new Date();
+    const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    link.download = `wcrm-accounting-pack-${dateStr}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    showToast("✓ Accounting Ledger & Staff Balances CSV downloaded!");
+  };
+
+  const handleSelectBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const dataObj = parsed?.data && typeof parsed.data === "object" ? parsed.data : parsed;
+      if (!dataObj || typeof dataObj.settings !== "object" || !Array.isArray(dataObj.employees)) {
+        showToast("⚠️ Invalid backup file: missing settings or employees array.", { type: "error" });
+        return;
+      }
+      setRestorePhrase("");
+      setRestorePreview({
+        fileName: file.name,
+        exportedAt: parsed?.exportedAt,
+        shopName: parsed?.shopName || dataObj.settings?.shopName,
+        counts: parsed?.counts || {
+          employees: Array.isArray(dataObj.employees) ? dataObj.employees.length : 0,
+          attendance: Array.isArray(dataObj.attendance) ? dataObj.attendance.length : 0,
+          orders: Array.isArray(dataObj.orders) ? dataObj.orders.length : 0,
+          ledger: Array.isArray(dataObj.ledger) ? dataObj.ledger.length : 0,
+          advances: Array.isArray(dataObj.advances) ? dataObj.advances.length : 0,
+        },
+        data: dataObj,
+      });
+    } catch {
+      showToast("⚠️ Could not read JSON backup file.", { type: "error" });
+    }
+  };
+
+  const handleExecuteRestore = async () => {
+    if (!restorePreview || restorePhrase.trim().toUpperCase() !== "RESTORE") return;
+    setIsRestoringBackup(true);
+    try {
+      const { getApiBaseUrl, getSyncToken, pullStoreFromCloud, DIRECT_RENDER_URL } = await import("@/lib/syncEngine");
+      const token = getSyncToken();
+      if (!token) {
+        showToast("⚠️ Admin sync token missing — please re-login first.", { type: "error" });
+        return;
+      }
+      const bodyStr = JSON.stringify({
+        backupSchemaVersion: 1,
+        confirmPhrase: "RESTORE",
+        data: restorePreview.data,
+      });
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Sync-Token": token,
+      };
+      let res = await fetch(`${getApiBaseUrl()}/sync/restore`, { method: "POST", headers, body: bodyStr }).catch(() => null);
+      if ((!res || res.status >= 502) && DIRECT_RENDER_URL) {
+        res = await fetch(`${DIRECT_RENDER_URL}/sync/restore`, { method: "POST", headers, body: bodyStr }).catch(() => null);
+      }
+      if (!res || !res.ok) {
+        const errBody = await res?.json().catch(() => ({}));
+        showToast(`⚠️ Restore failed: ${errBody?.detail || res?.statusText || "Server error"}`, {
+          type: "error",
+        });
+        return;
+      }
+      await pullStoreFromCloud(true, true);
+      setRestorePreview(null);
+      setRestorePhrase("");
+      showToast("✓ Full backup restored cleanly! Pre-restore snapshot saved in database.");
+    } finally {
+      setIsRestoringBackup(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <ConfirmDialog
@@ -258,6 +418,89 @@ export default function SettingsPage() {
         onConfirm={handleConfirmedModalAction}
         onCancel={() => setConfirmModal(null)}
       />
+
+      {/* Backup Restore Preview Confirmation Modal */}
+      {restorePreview && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Restore Cloud Backup?</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  File: <span className="font-mono font-semibold text-slate-700">{restorePreview.fileName}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRestorePreview(null)}
+                className="text-xs font-bold text-slate-500 hover:text-slate-800 px-2 py-1 rounded-lg cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 text-xs space-y-1.5">
+              {restorePreview.shopName && (
+                <div>
+                  <span className="text-slate-500">Shop:</span>{" "}
+                  <strong className="text-slate-900">{restorePreview.shopName}</strong>
+                </div>
+              )}
+              {restorePreview.exportedAt && (
+                <div>
+                  <span className="text-slate-500">Exported:</span>{" "}
+                  <span className="font-mono text-slate-800">
+                    {new Date(restorePreview.exportedAt).toLocaleString()}
+                  </span>
+                </div>
+              )}
+              <div className="grid grid-cols-2 gap-1.5 pt-1 font-mono text-[11px] text-slate-700">
+                <span>Staff: {restorePreview.counts.employees ?? 0}</span>
+                <span>Attendance: {restorePreview.counts.attendance ?? 0}</span>
+                <span>Orders: {restorePreview.counts.orders ?? 0}</span>
+                <span>Ledger: {restorePreview.counts.ledger ?? 0}</span>
+                <span>Advances: {restorePreview.counts.advances ?? 0}</span>
+              </div>
+            </div>
+
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900 font-medium">
+              🛡️ Safety Guarantee: Before overwriting, your current live database is automatically backed up inside PostgreSQL as <code className="font-mono">pre_restore_snapshot</code>, and staff Web Push keys stay intact.
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="restore-phrase-input" className="text-xs font-bold text-slate-700">
+                Type <span className="font-mono text-red-700">RESTORE</span> to confirm
+              </label>
+              <input
+                id="restore-phrase-input"
+                type="text"
+                placeholder="RESTORE"
+                value={restorePhrase}
+                onChange={(e) => setRestorePhrase(e.target.value)}
+                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2 text-sm font-mono font-bold text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-red-500/30"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setRestorePreview(null)}
+                className="px-4 py-2 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isRestoringBackup || restorePhrase.trim().toUpperCase() !== "RESTORE"}
+                onClick={handleExecuteRestore}
+                className="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-40 text-white rounded-xl text-xs font-bold cursor-pointer"
+              >
+                {isRestoringBackup ? "Restoring..." : "Confirm & Restore Cloud"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -911,6 +1154,61 @@ export default function SettingsPage() {
             )}
           </div>
         )}
+
+        {/* Data Backup & Recovery Card */}
+        <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-xs space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-blue-50 text-[#1a73e8] flex items-center justify-center shrink-0">
+                <Database size={20} />
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-slate-900">Data Backup & Recovery</h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Download a 1-click full cloud snapshot (.json), export accounting balances CSV, or safely restore from a saved backup.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <input
+            ref={backupFileInputRef}
+            type="file"
+            accept=".json,application/json"
+            onChange={handleSelectBackupFile}
+            className="hidden"
+          />
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <button
+              type="button"
+              disabled={isDownloadingBackup}
+              onClick={handleDownloadFullBackup}
+              className="flex items-center justify-center gap-2 px-4 py-2.5 bg-[#1a73e8] hover:bg-blue-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-xs transition-colors cursor-pointer"
+            >
+              <Download size={15} />
+              <span>{isDownloadingBackup ? "Preparing Backup..." : "Download Full Backup (.JSON)"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExportAccountantCSV}
+              className="flex items-center justify-center gap-2 px-4 py-2.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold transition-colors cursor-pointer"
+            >
+              <Download size={15} />
+              <span>Export Accounting Pack (.CSV)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => backupFileInputRef.current?.click()}
+              className="flex items-center justify-center gap-2 px-4 py-2.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold transition-colors cursor-pointer"
+            >
+              <Upload size={15} />
+              <span>Restore Backup (.JSON)</span>
+            </button>
+          </div>
+        </div>
 
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-2">
           <button

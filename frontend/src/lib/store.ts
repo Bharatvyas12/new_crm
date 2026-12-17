@@ -214,13 +214,24 @@ export interface LedgerEntry {
   id: string;
   employeeName: string;
   employeeCode: string;
-  type: "ADVANCE_DISBURSEMENT" | "ADVANCE_REPAYMENT" | "SALARY_CREDIT" | "BONUS_INCENTIVE" | "DEDUCTION_PENALTY" | "EXPENSE_REIMBURSEMENT";
+  type:
+    | "ADVANCE_DISBURSEMENT"
+    | "ADVANCE_REPAYMENT"
+    | "SALARY_CREDIT"
+    | "BONUS_INCENTIVE"
+    | "DEDUCTION_PENALTY"
+    | "EXPENSE_REIMBURSEMENT"
+    | "OPENING_ADVANCE_BALANCE"
+    | "OPENING_SALARY_PAYABLE";
   amount: number;
   paymentMode: "Cash" | "Bank Transfer" | "UPI" | "Salary Deduction";
   referenceNo?: string;
   description: string;
   date: string;
   runningBalance: number;
+  timestampMs?: number;
+  settledAdvanceIds?: string[];
+  payrollMonthKey?: string;
 }
 
 export interface OrderItem {
@@ -1175,39 +1186,35 @@ export const disburseAdvanceInStore = (advanceId: string): { success: boolean; m
   const advance = store.advances.find((a) => a.id === advanceId);
   if (!advance) return { success: false, message: "Advance record not found" };
 
+  const nowMs = Date.now();
   advance.status = "Disbursed";
-  advance.disbursedAt = new Date().toLocaleDateString("en-US", {
+  advance.outstanding = Number(advance.outstanding) > 0 ? Number(advance.outstanding) : Number(advance.amount) || 0;
+  advance.disbursedAt = new Date(nowMs).toLocaleDateString("en-US", {
     month: "short",
     day: "2-digit",
     year: "numeric",
     hour: "2-digit",
     minute: "2-digit",
   });
-
-  const lastLedger = store.ledger.filter((l) => l.employeeCode === advance.code).pop();
-  const prevBalance = lastLedger ? lastLedger.runningBalance : 25000;
-  const newBalance = prevBalance - advance.amount;
+  advance._updatedTimestamp = nowMs;
 
   const newEntry: LedgerEntry = {
-    id: `led-${Date.now()}`,
+    id: `led-${nowMs}`,
     employeeName: advance.employee,
     employeeCode: advance.code,
     type: "ADVANCE_DISBURSEMENT",
-    amount: advance.amount,
-    paymentMode: "Cash",
+    amount: Number(advance.amount) || 0,
+    paymentMode: advance.mode === "CASH" ? "Cash" : "Salary Deduction",
     referenceNo: `ADV-${Math.random().toString(36).substring(2, 6).toUpperCase()}`,
     description: `Advance Disbursed: ${advance.reason} (${advance.mode})`,
-    date: new Date().toLocaleDateString("en-US", {
-      month: "short",
-      day: "2-digit",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    }),
-    runningBalance: newBalance,
+    date: advance.disbursedAt,
+    runningBalance: 0,
+    timestampMs: nowMs,
+    settledAdvanceIds: [advance.id],
   };
 
-  store.ledger = [newEntry, ...store.ledger];
+  store.ledger = [newEntry, ...(store.ledger || [])];
+  recalculateEmployeeLedgerBalances(store, advance.code);
   saveCRMStore(store);
 
   return {
@@ -1546,20 +1553,182 @@ export const updateShopSettingsInStore = (settings: Partial<ShopSettings>) => {
   return store.settings;
 };
 
+export const isLedgerCreditType = (type: LedgerEntry["type"] | string): boolean => {
+  return (
+    type === "SALARY_CREDIT" ||
+    type === "BONUS_INCENTIVE" ||
+    type === "EXPENSE_REIMBURSEMENT" ||
+    type === "ADVANCE_REPAYMENT" ||
+    type === "OPENING_SALARY_PAYABLE"
+  );
+};
+
+export const parseLedgerDateToMs = (rawDate?: string): number => {
+  if (!rawDate) return 0;
+  const clean = rawDate.replace(/\s+at\s+/i, " ").trim();
+  const isoMatch = clean.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (isoMatch) {
+    return new Date(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3]), 0, 0, 0, 0).getTime();
+  }
+  const parsed = Date.parse(clean);
+  return Number.isNaN(parsed) ? 0 : parsed;
+};
+
+export const getLedgerEntrySortMs = (entry: LedgerEntry): number => {
+  if (typeof entry.timestampMs === "number" && entry.timestampMs > 0) {
+    return entry.timestampMs;
+  }
+  const dateMs = parseLedgerDateToMs(entry.date);
+  if (dateMs > 0) return dateMs;
+  const idMatch = String(entry.id || "").match(/(\d{10,13})/);
+  return idMatch ? Number(idMatch[1]) : 0;
+};
+
+const getLedgerIdSequenceMs = (id?: string): number => {
+  const m = String(id || "").match(/(\d{10,13})/);
+  return m ? Number(m[1]) : 0;
+};
+
+export const recalculateEmployeeLedgerBalances = (store: CRMStoreData, empCode: string): number => {
+  const norm = (empCode || "").trim().toUpperCase();
+  if (!norm || !Array.isArray(store.ledger)) return 0;
+
+  const empEntries = store.ledger.filter(
+    (l) => (l.employeeCode || "").trim().toUpperCase() === norm
+  );
+
+  // Sort chronologically ascending (Opening Balance entries tie-break before same-timestamp transactions)
+  empEntries.sort((a, b) => {
+    const tA = getLedgerEntrySortMs(a);
+    const tB = getLedgerEntrySortMs(b);
+    if (tA !== tB) return tA - tB;
+    const isOpenA = String(a.type || "").startsWith("OPENING_") ? 0 : 1;
+    const isOpenB = String(b.type || "").startsWith("OPENING_") ? 0 : 1;
+    if (isOpenA !== isOpenB) return isOpenA - isOpenB;
+    return getLedgerIdSequenceMs(a.id) - getLedgerIdSequenceMs(b.id);
+  });
+
+  let running = 0;
+  empEntries.forEach((item) => {
+    const amt = Number(item.amount) || 0;
+    running = isLedgerCreditType(item.type) ? running + amt : running - amt;
+    item.runningBalance = running;
+  });
+
+  // Sort store.ledger newest-first globally so UI views & index [0] stay current
+  store.ledger.sort((a, b) => {
+    const diff = getLedgerEntrySortMs(b) - getLedgerEntrySortMs(a);
+    if (diff !== 0) return diff;
+    return getLedgerIdSequenceMs(b.id) - getLedgerIdSequenceMs(a.id);
+  });
+
+  return running;
+};
+
+const applyAdvanceRepaymentFIFO = (
+  store: CRMStoreData,
+  empCode: string,
+  repaymentAmount: number
+): string[] => {
+  const norm = (empCode || "").trim().toUpperCase();
+  let remaining = Number(repaymentAmount) || 0;
+  const settledIds: string[] = [];
+  if (!norm || remaining <= 0 || !Array.isArray(store.advances)) return settledIds;
+
+  // Sort employee Disbursed advances oldest-first (FIFO)
+  const openAdvs = store.advances
+    .filter(
+      (a) =>
+        ((a.code || a.employeeId || "").trim().toUpperCase() === norm) &&
+        a.status === "Disbursed" &&
+        (Number(a.outstanding) || 0) > 0
+    )
+    .sort((a, b) => {
+      const tA = Number(a._updatedTimestamp) || parseLedgerDateToMs(a.disbursedAt || a.requestedAt);
+      const tB = Number(b._updatedTimestamp) || parseLedgerDateToMs(b.disbursedAt || b.requestedAt);
+      return tA - tB;
+    });
+
+  for (const adv of openAdvs) {
+    if (remaining <= 0) break;
+    const curOut = Number(adv.outstanding) || 0;
+    const deducted = Math.min(curOut, remaining);
+    adv.outstanding = Math.max(0, curOut - deducted);
+    adv._updatedTimestamp = Date.now();
+    remaining -= deducted;
+    settledIds.push(adv.id);
+  }
+  return settledIds;
+};
+
+export const computeEmployeeUnifiedAdvanceDue = (store: CRMStoreData, empCode: string): number => {
+  const norm = (empCode || "").trim().toUpperCase();
+  if (!norm) return 0;
+
+  const empLedger = (store.ledger || []).filter(
+    (l) => (l.employeeCode || "").trim().toUpperCase() === norm
+  );
+
+  const ledgerDebits = empLedger
+    .filter((l) => l.type === "OPENING_ADVANCE_BALANCE" || l.type === "ADVANCE_DISBURSEMENT")
+    .reduce((sum, l) => sum + (Number(l.amount) || 0), 0);
+
+  const ledgerRepayments = empLedger
+    .filter((l) => l.type === "ADVANCE_REPAYMENT")
+    .reduce((sum, l) => sum + (Number(l.amount) || 0), 0);
+
+  const linkedAdvIds = new Set<string>();
+  let disbursementRowsCount = 0;
+  empLedger.forEach((l) => {
+    if (l.type === "ADVANCE_DISBURSEMENT") {
+      disbursementRowsCount += 1;
+      (l.settledAdvanceIds || []).forEach((id) => linkedAdvIds.add(id));
+    }
+  });
+
+  const empDisbursedAdvs = (store.advances || []).filter(
+    (a) =>
+      ((a.code || a.employeeId || "").trim().toUpperCase() === norm) &&
+      a.status === "Disbursed"
+  );
+
+  // Account safely for any legacy Disbursed advance rows without a matching ledger entry
+  let unlinkedLegacyOutstanding = 0;
+  if (empDisbursedAdvs.length > disbursementRowsCount) {
+    const unlinked = empDisbursedAdvs.filter((a) => !linkedAdvIds.has(a.id));
+    const missingCount = empDisbursedAdvs.length - disbursementRowsCount;
+    unlinked.slice(0, missingCount).forEach((a) => {
+      unlinkedLegacyOutstanding += Number(a.outstanding ?? a.amount) || 0;
+    });
+  }
+
+  return Math.max(0, ledgerDebits + unlinkedLegacyOutstanding - ledgerRepayments);
+};
+
 export const addLedgerEntryInStore = (entry: Omit<LedgerEntry, "id" | "runningBalance">) => {
   const store = getCRMStore();
-  const lastLedger = store.ledger.filter((l) => l.employeeCode === entry.employeeCode).pop();
-  const prevBalance = lastLedger ? lastLedger.runningBalance : 0;
-  const runningBalance = entry.type.includes("CREDIT") || entry.type.includes("DISBURSEMENT")
-    ? prevBalance + entry.amount
-    : prevBalance - entry.amount;
+  if (!Array.isArray(store.ledger)) store.ledger = [];
+
+  const resolvedTs =
+    typeof entry.timestampMs === "number" && entry.timestampMs > 0
+      ? entry.timestampMs
+      : parseLedgerDateToMs(entry.date) || Date.now();
+
+  let settledAdvanceIds = entry.settledAdvanceIds;
+  if (entry.type === "ADVANCE_REPAYMENT" && (!settledAdvanceIds || settledAdvanceIds.length === 0)) {
+    settledAdvanceIds = applyAdvanceRepaymentFIFO(store, entry.employeeCode, entry.amount);
+  }
 
   const newEntry: LedgerEntry = {
     id: `led-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
     ...entry,
-    runningBalance,
+    amount: Number(entry.amount) || 0,
+    timestampMs: resolvedTs,
+    settledAdvanceIds,
+    runningBalance: 0,
   };
   store.ledger = [newEntry, ...store.ledger];
+  recalculateEmployeeLedgerBalances(store, newEntry.employeeCode);
   saveCRMStore(store);
   return newEntry;
 };
