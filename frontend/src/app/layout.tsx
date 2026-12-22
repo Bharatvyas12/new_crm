@@ -8,13 +8,13 @@ import { PWAInstallPrompt } from "@/components/PWAInstallPrompt";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Mahesh Enterprises — Operations Platform",
-  description: "Mobile-first workforce operations, attendance, tasks, orders, and payroll",
+  title: "MAZOR — EXCELLENCE IN EVERY DETAIL | Mahesh Enterprises",
+  description: "MAZOR mobile-first workforce operations, attendance, tasks, orders, and payroll platform",
   manifest: "/manifest.json",
   appleWebApp: {
     capable: true,
     statusBarStyle: "black-translucent",
-    title: "Mahesh Enterprises",
+    title: "MAZOR",
   },
   icons: {
     icon: "/icon-192.png",

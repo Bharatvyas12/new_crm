@@ -271,6 +271,7 @@ async def test_scheduler_shift_reminders_and_5min_shop_hours_alerts(monkeypatch)
     from datetime import datetime
 
     pushed = []
+    pg_saves = []
 
     async def fake_dispatch(title, body, url="/app", target_code=None, tag=None):
         pushed.append({"title": title, "body": body, "url": url, "target_code": target_code, "tag": tag})
@@ -279,17 +280,30 @@ async def test_scheduler_shift_reminders_and_5min_shop_hours_alerts(monkeypatch)
     async def noop_async(*args, **kwargs):
         return True
 
+    async def track_pg_save(*args, **kwargs):
+        pg_saves.append(1)
+        return True
+
     monkeypatch.setattr(sync, "dispatch_web_push_async", fake_dispatch)
     monkeypatch.setattr(sync, "_ensure_store_loaded", noop_async)
     monkeypatch.setattr(sync, "_save_store_to_disk", lambda: None)
-    monkeypatch.setattr(sync, "save_store_to_postgres", noop_async)
+    monkeypatch.setattr(sync, "save_store_to_postgres", track_pg_save)
 
     orig_cache = dict(sync._store_cache)
+    orig_subs = dict(sync._push_subscriptions)
+    orig_ram = dict(sync._ram_reminder_cooldowns)
     sync._store_cache.clear()
+    sync._push_subscriptions.clear()
+    sync._ram_reminder_cooldowns["lastOrderReminderAt"] = 0.0
+    sync._ram_reminder_cooldowns["lastTaskReminderAt"] = {}
     try:
         base_date = datetime(2026, 12, 14, 8, 5, 0, tzinfo=sync.IST_TZ)
         today_str = base_date.strftime("%b %d, %Y")
         today_iso = base_date.strftime("%Y-%m-%d")
+
+        # Register push subscriptions for E001 and E003 (unsubscribed targets skip unnecessary 5-min work)
+        sync._push_subscriptions["https://fcm/e001"] = {"subscription": {"endpoint": "https://fcm/e001"}, "employeeCode": "E001"}
+        sync._push_subscriptions["https://fcm/e003"] = {"subscription": {"endpoint": "https://fcm/e003"}, "employeeCode": "E003"}
 
         sync._store_cache.update({
             "settings": {"shiftStart": "08:00", "shiftEnd": "20:00"},
@@ -343,18 +357,21 @@ async def test_scheduler_shift_reminders_and_5min_shop_hours_alerts(monkeypatch)
         assert ("E002", "wcrm-task-ungrabbed-5m") not in targets  # exempt approved leave
         # Redaction hides _schedulerState from clients
         assert "_schedulerState" not in sync._redact_store_for_actor(sync._store_cache, {"role": "ADMIN", "code": "ADMIN001"})
+        assert len(pg_saves) == 1  # sentFlags persisted once
 
         # Tick 2 at 08:07 IST (< 5 min): deduplicated cleanly (no duplicate check-in, order, or task alert)
         pushed.clear()
         await sync._run_notification_scheduler_tick(now_ist=datetime(2026, 12, 14, 8, 7, 0, tzinfo=sync.IST_TZ))
         assert pushed == []
+        assert len(pg_saves) == 1
 
-        # Tick 3 at 08:11 IST (> 5 min): 5-min Order & Task repeat reminders fire again, Check-In does NOT repeat
+        # Tick 3 at 08:11 IST (> 5 min): 5-min Order & Task repeat reminders fire again via RAM cooldowns with ZERO Postgres writes!
         await sync._run_notification_scheduler_tick(now_ist=datetime(2026, 12, 14, 8, 11, 0, tzinfo=sync.IST_TZ))
         tags3 = [p["tag"] for p in pushed]
         assert f"wcrm-shift-checkin-{today_iso}" not in tags3
         assert "wcrm-order-unclaimed-5m" in tags3
         assert "wcrm-task-ungrabbed-5m" in tags3
+        assert len(pg_saves) == 1  # Zero unnecessary Postgres writes for 5-min cooldowns!
 
         # Tick 4 at 20:05 IST (shiftEnd): Check-Out fires ONLY for ACTIVE E003; no 5-min order/task reminders after shiftEnd
         pushed.clear()
@@ -370,6 +387,10 @@ async def test_scheduler_shift_reminders_and_5min_shop_hours_alerts(monkeypatch)
     finally:
         sync._store_cache.clear()
         sync._store_cache.update(orig_cache)
+        sync._push_subscriptions.clear()
+        sync._push_subscriptions.update(orig_subs)
+        sync._ram_reminder_cooldowns.clear()
+        sync._ram_reminder_cooldowns.update(orig_ram)
 
 
 def test_dead_endpoint_rejects_resubscribe_and_redacts_store(monkeypatch):
@@ -465,9 +486,12 @@ async def test_scheduler_sequential_dispatch_prunes_dead_endpoint_without_duplic
     orig_cache = dict(sync._store_cache)
     orig_subs = dict(sync._push_subscriptions)
     orig_pruned = set(sync._pruned_push_endpoints)
+    orig_ram = dict(sync._ram_reminder_cooldowns)
     sync._store_cache.clear()
     sync._push_subscriptions.clear()
     sync._pruned_push_endpoints.clear()
+    sync._ram_reminder_cooldowns["lastOrderReminderAt"] = 0.0
+    sync._ram_reminder_cooldowns["lastTaskReminderAt"] = {}
 
     try:
         now_ist = datetime(2026, 12, 14, 11, 0, 0, tzinfo=sync.IST_TZ)
@@ -484,8 +508,6 @@ async def test_scheduler_sequential_dispatch_prunes_dead_endpoint_without_duplic
             "tasks": [{"id": "t1", "title": "Task E010", "status": "Assigned", "assigneeCode": "E010"}],
             "_schedulerState": {
                 "sentFlags": {f"checkin:{today_iso}:E010": now_ist.timestamp()},
-                "lastOrderReminderAt": 0.0,
-                "lastTaskReminderAt": {},
             },
         })
         sync._push_subscriptions["https://fcm/e010-410"] = {
@@ -504,6 +526,58 @@ async def test_scheduler_sequential_dispatch_prunes_dead_endpoint_without_duplic
         assert attempts.count("https://fcm/e010-410") == 1
         assert "https://fcm/e010-410" not in sync._push_subscriptions
         assert "https://fcm/e010-410" in sync._store_cache.get("_deadPushEndpoints", {})
+    finally:
+        sync._store_cache.clear()
+        sync._store_cache.update(orig_cache)
+        sync._push_subscriptions.clear()
+        sync._push_subscriptions.update(orig_subs)
+        sync._pruned_push_endpoints.clear()
+        sync._pruned_push_endpoints.update(orig_pruned)
+        sync._ram_reminder_cooldowns.clear()
+        sync._ram_reminder_cooldowns.update(orig_ram)
+
+
+def test_admin_push_status_endpoint_and_redaction(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    async def noop_async(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(sync, "_save_store_to_disk", lambda: None)
+    monkeypatch.setattr(sync, "save_store_to_postgres", noop_async)
+    monkeypatch.setattr(sync, "load_store_from_postgres", noop_async)
+    monkeypatch.setattr(sync, "_load_store_from_disk", lambda: None)
+
+    orig_cache = dict(sync._store_cache)
+    orig_subs = dict(sync._push_subscriptions)
+    orig_pruned = set(sync._pruned_push_endpoints)
+    sync._store_cache.clear()
+    sync._store_cache.update(sync._get_initial_clean_store())
+    sync._push_subscriptions.clear()
+    sync._pruned_push_endpoints.clear()
+
+    try:
+        sync._push_subscriptions["https://fcm/secret-ep-1"] = {
+            "subscription": {"endpoint": "https://fcm/secret-ep-1", "keys": {"auth": "secret"}},
+            "employeeCode": "E001",
+            "subscribed_at": "2026-12-22T06:00:00Z",
+        }
+        sync._store_cache["_push_subscriptions"] = sync._push_subscriptions
+
+        with TestClient(app) as client:
+            emp_token = sync._create_sync_token("E001", "EMPLOYEE")
+            adm_token = sync._create_sync_token("ADMIN001", "ADMIN")
+
+            assert client.get("/api/v1/sync/push-status").status_code == 401
+            assert client.get("/api/v1/sync/push-status", headers={"X-Sync-Token": emp_token}).status_code == 403
+
+            res = client.get("/api/v1/sync/push-status", headers={"X-Sync-Token": adm_token})
+            assert res.status_code == 200
+            body = res.json()
+            assert body["totalSubscribers"] == 1
+            assert body["subscribersByCode"]["E001"]["count"] == 1
+            assert "secret-ep-1" not in str(body)
     finally:
         sync._store_cache.clear()
         sync._store_cache.update(orig_cache)

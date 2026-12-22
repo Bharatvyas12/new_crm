@@ -1447,3 +1447,34 @@ export const fetchEmployeeLocationStatus = async (
     return null;
   }
 };
+
+export interface EmployeePushStatusEntry {
+  count: number;
+  lastSubscribedAt?: string;
+}
+
+export interface AdminPushStatusResponse {
+  subscribersByCode: Record<string, EmployeePushStatusEntry>;
+  totalSubscribers: number;
+}
+
+export const fetchAdminPushStatus = async (): Promise<AdminPushStatusResponse | null> => {
+  if (typeof window === "undefined") return null;
+  if (!getSyncToken()) return null;
+  const headers = getSyncHeaders();
+  for (const base of [getApiBaseUrl(), DIRECT_RENDER_URL]) {
+    try {
+      const res = await fetch(`${base}/sync/push-status?_t=${Date.now()}`, {
+        headers,
+        cache: "no-store",
+      });
+      if (res.ok) {
+        return (await res.json()) as AdminPushStatusResponse;
+      }
+      if (res.status === 401 || res.status === 403) return null;
+    } catch {
+      // retry direct Render URL
+    }
+  }
+  return null;
+};

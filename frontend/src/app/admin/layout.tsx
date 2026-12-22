@@ -685,7 +685,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         {/* Admin Footer */}
         <footer className="border-t border-slate-200 bg-white py-4 px-4 sm:px-8 text-center sm:text-left">
           <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
-            <p>© 2026 Workforce CRM • Operations & Payroll Portal</p>
+            <p>© 2026 MAZOR — Excellence in Every Detail • Mahesh Enterprises</p>
             <div className="flex items-center gap-4 text-[11px]">
               <Link href="/privacy" className="text-slate-600 hover:text-blue-600 underline underline-offset-2 transition-colors">
                 Privacy Policy & Security Standards

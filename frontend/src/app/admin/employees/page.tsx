@@ -29,6 +29,8 @@ import {
   Sparkles,
   MapPin,
   Navigation,
+  Bell,
+  BellOff,
 } from "lucide-react";
 import {
   getCRMStore,
@@ -44,8 +46,10 @@ import {
 import {
   requestEmployeeLocationPing,
   fetchEmployeeLocationStatus,
+  fetchAdminPushStatus,
   releaseSessionLock,
   EmployeeLocationStatusResponse,
+  EmployeePushStatusEntry,
 } from "@/lib/syncEngine";
 import { useLanguage } from "@/lib/i18n";
 
@@ -72,6 +76,7 @@ export default function EmployeesPage() {
   const [trackError, setTrackError] = useState<string | null>(null);
   const [remoteLocStatus, setRemoteLocStatus] = useState<EmployeeLocationStatusResponse | null>(null);
   const [unlockingCode, setUnlockingCode] = useState<string | null>(null);
+  const [pushStatusMap, setPushStatusMap] = useState<Record<string, EmployeePushStatusEntry> | null>(null);
   const autoTrackHandledRef = useRef<string | null>(null);
   const [employees, setEmployees] = useState<EmployeeItem[]>([]);
   const [statusFilter, setStatusFilter] = useState("Any");
@@ -85,27 +90,38 @@ export default function EmployeesPage() {
   };
 
   useEffect(() => {
+    let active = true;
     loadEmployees();
     const unsubscribe = subscribeToCRMStore(() => loadEmployees());
 
+    const refreshPushStatus = () => {
+      void fetchAdminPushStatus().then((res) => {
+        if (active && res?.subscribersByCode) {
+          setPushStatusMap(res.subscribersByCode);
+        }
+      });
+    };
+
     import("@/lib/syncEngine").then(async (mod) => {
       const cloudData = await mod.pullStoreFromCloud(true);
-      if (cloudData) {
+      if (active && cloudData) {
         setStoreData(cloudData);
         setEmployees(cloudData.employees || []);
       }
+      refreshPushStatus();
     });
 
     const interval = setInterval(async () => {
       const { pullStoreFromCloud } = await import("@/lib/syncEngine");
-      const cloudData = await pullStoreFromCloud(true);
-      if (cloudData) {
+      const cloudData = await pullStoreFromCloud(false);
+      if (active && cloudData) {
         setStoreData(cloudData);
         setEmployees(cloudData.employees || []);
       }
     }, 6000);
 
     return () => {
+      active = false;
       unsubscribe();
       clearInterval(interval);
     };
@@ -640,6 +656,29 @@ export default function EmployeesPage() {
                         >
                           <Lock size={9} />
                           {activeSess.deviceName || "Locked"}
+                        </span>
+                      );
+                    })()}
+                    {(() => {
+                      if (!pushStatusMap) return null;
+                      const normEmpCode = (emp.code || "").trim().toUpperCase();
+                      const pushEntry = pushStatusMap[normEmpCode];
+                      const subCount = pushEntry?.count || 0;
+                      return subCount > 0 ? (
+                        <span
+                          className="mt-1 ml-1 inline-flex items-center gap-1 text-[9px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded"
+                          title={`Web Push active (${subCount} device${subCount > 1 ? "s" : ""})`}
+                        >
+                          <Bell size={9} />
+                          Push ON ({subCount})
+                        </span>
+                      ) : (
+                        <span
+                          className="mt-1 ml-1 inline-flex items-center gap-1 text-[9px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded"
+                          title="Employee has not enabled phone Web Push alerts yet"
+                        >
+                          <BellOff size={9} />
+                          Push OFF
                         </span>
                       );
                     })()}

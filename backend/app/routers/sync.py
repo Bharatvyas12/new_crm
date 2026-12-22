@@ -28,6 +28,10 @@ _store_updated_at: str = datetime.now(timezone.utc).isoformat()
 _push_subscriptions: Dict[str, Dict[str, Any]] = {}
 _pruned_push_endpoints: set[str] = set()
 _last_push_diagnostics: Dict[str, Any] = {"failed_details": [], "cleaned_count": 0}
+_ram_reminder_cooldowns: Dict[str, Any] = {
+    "lastOrderReminderAt": 0.0,
+    "lastTaskReminderAt": {},
+}
 _DEAD_ENDPOINT_TTL_SEC = 30 * 86400
 _MAX_DEAD_ENDPOINTS = 500
 
@@ -1250,6 +1254,36 @@ async def subscribe_to_push(payload: PushSubscriptionPayload, request: Request):
     return {"status": "subscribed", "employeeCode": norm_code, "count": len(_push_subscriptions)}
 
 
+@router.get("/push-status")
+async def get_admin_push_status(request: Request):
+    """Returns per-employee Web Push subscription readiness summary without exposing endpoints or keys (Admin only)."""
+    await require_sync_admin(await get_sync_actor(request))
+    await _ensure_store_loaded()
+    subs_source = dict(_store_cache.get("_push_subscriptions") or {})
+    subs_source.update(_push_subscriptions)
+
+    subscribers_by_code: Dict[str, Dict[str, Any]] = {}
+    total_valid = 0
+    for ep, item in subs_source.items():
+        if ep in _pruned_push_endpoints or not isinstance(item, dict) or not isinstance(item.get("subscription"), dict):
+            continue
+        code = str(item.get("employeeCode") or "ALL").strip().upper()
+        sub_at = str(item.get("subscribed_at") or "")
+        total_valid += 1
+        entry = subscribers_by_code.get(code)
+        if not entry:
+            subscribers_by_code[code] = {"count": 1, "lastSubscribedAt": sub_at}
+        else:
+            entry["count"] = int(entry.get("count") or 0) + 1
+            if sub_at and sub_at > str(entry.get("lastSubscribedAt") or ""):
+                entry["lastSubscribedAt"] = sub_at
+
+    return {
+        "subscribersByCode": subscribers_by_code,
+        "totalSubscribers": total_valid,
+    }
+
+
 class TestPushPayload(BaseModel):
     scope: Optional[str] = None
 
@@ -1274,7 +1308,7 @@ async def trigger_test_push(request: Request, payload: Optional[TestPushPayload]
     _last_push_diagnostics["failed_details"] = []
     _last_push_diagnostics["cleaned_count"] = 0
     sent = await dispatch_web_push_async(
-        "🔔 Workforce CRM Alert!",
+        "🔔 MAZOR Alert!",
         "Live test alert! Push notification & sound are fully active on this device.",
         target_url,
         target_code,
@@ -3151,6 +3185,19 @@ def _is_task_needing_action(task: Dict[str, Any]) -> bool:
     return False
 
 
+def _has_matching_push_subscriber(target_code: Optional[str]) -> bool:
+    subs_source = _store_cache.get("_push_subscriptions")
+    merged_subs: Dict[str, Any] = dict(subs_source) if isinstance(subs_source, dict) else {}
+    merged_subs.update(_push_subscriptions)
+    for ep, item in merged_subs.items():
+        if ep in _pruned_push_endpoints:
+            continue
+        if isinstance(item, dict) and isinstance(item.get("subscription"), dict):
+            if _target_matches_subscriber(item.get("employeeCode"), target_code):
+                return True
+    return False
+
+
 async def _run_notification_scheduler_tick(now_ist: Optional[datetime] = None) -> list[Dict[str, Any]]:
     """Evaluates IST shift Check-In/Out windows and 5-minute shop-hours Order/Task reminders."""
     now_dt = now_ist or datetime.now(IST_TZ)
@@ -3175,6 +3222,7 @@ async def _run_notification_scheduler_tick(now_ist: Optional[datetime] = None) -
         if end_mins <= start_mins:
             end_mins = 20 * 60
 
+        # Persist only daily Check-In/Out sentFlags in PostgreSQL; 5-minute repeat cooldowns live in RAM
         sched = _store_cache.setdefault("_schedulerState", {})
         if not isinstance(sched, dict):
             sched = {}
@@ -3183,10 +3231,11 @@ async def _run_notification_scheduler_tick(now_ist: Optional[datetime] = None) -
         if not isinstance(sent_flags, dict):
             sent_flags = {}
             sched["sentFlags"] = sent_flags
-        last_task_map = sched.setdefault("lastTaskReminderAt", {})
-        if not isinstance(last_task_map, dict):
-            last_task_map = {}
-            sched["lastTaskReminderAt"] = last_task_map
+        if "lastOrderReminderAt" in sched or "lastTaskReminderAt" in sched:
+            sched.pop("lastOrderReminderAt", None)
+            sched.pop("lastTaskReminderAt", None)
+            state_changed = True
+        last_task_map = _ram_reminder_cooldowns.setdefault("lastTaskReminderAt", {})
 
         # Prune prior-day sentFlags to keep persisted store compact
         for stale_key in [k for k in list(sent_flags.keys()) if today_iso not in k]:
@@ -3268,17 +3317,16 @@ async def _run_notification_scheduler_tick(now_ist: Optional[datetime] = None) -
                         "tag": f"wcrm-shift-checkout-{today_iso}",
                     })
 
-        # 2. Strictly Shop-Hours Only 5-Minute Order & Task Reminders
+        # 2. Strictly Shop-Hours Only 5-Minute Order & Task Reminders (RAM cooldowns; skip 0-subscriber targets)
         in_shop_hours = start_mins <= now_mins < end_mins
         if in_shop_hours:
             unclaimed_orders = [
                 o for o in orders
                 if isinstance(o, dict) and not o.get("isDeleted") and o.get("status") == "Broadcasted"
             ]
-            last_ord_at = float(sched.get("lastOrderReminderAt") or 0.0)
-            if unclaimed_orders and (now_epoch - last_ord_at >= 300):
-                sched["lastOrderReminderAt"] = now_epoch
-                state_changed = True
+            last_ord_at = float(_ram_reminder_cooldowns.get("lastOrderReminderAt") or 0.0)
+            if unclaimed_orders and (now_epoch - last_ord_at >= 300) and _has_matching_push_subscriber("EMPLOYEES"):
+                _ram_reminder_cooldowns["lastOrderReminderAt"] = now_epoch
                 top_ord = unclaimed_orders[0]
                 dispatches.append({
                     "title": f"📦 {len(unclaimed_orders)} Order(s) Waiting in Pool!",
@@ -3301,9 +3349,8 @@ async def _run_notification_scheduler_tick(now_ist: Optional[datetime] = None) -
 
             for grp_target, grp_list in grouped_tasks.items():
                 last_t_at = float(last_task_map.get(grp_target) or 0.0)
-                if now_epoch - last_t_at >= 300:
+                if now_epoch - last_t_at >= 300 and _has_matching_push_subscriber(grp_target):
                     last_task_map[grp_target] = now_epoch
-                    state_changed = True
                     rev_cnt = sum(
                         1 for t in grp_list
                         if str(t.get("status") or "") == "In Progress"

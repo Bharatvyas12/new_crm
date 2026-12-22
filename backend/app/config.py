@@ -4,7 +4,7 @@ import json
 
 
 class Settings(BaseSettings):
-    PROJECT_NAME: str = "Workforce CRM"
+    PROJECT_NAME: str = "MAZOR — EXCELLENCE IN EVERY DETAIL"
     API_V1_STR: str = "/api/v1"
     ENVIRONMENT: str = "development"
 

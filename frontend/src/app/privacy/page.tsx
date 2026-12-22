@@ -43,13 +43,13 @@ export default function PrivacyPolicyPage() {
         {/* Title Section */}
         <div className="space-y-3">
           <span className="text-xs font-mono uppercase tracking-widest text-blue-400 font-bold block">
-            Workforce CRM • Legal & Compliance
+            MAZOR • Legal & Compliance
           </span>
           <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
             Privacy Policy & Data Security
           </h1>
           <p className="text-sm text-slate-400 max-w-2xl">
-            This document outlines how Workforce CRM collects, safeguards, and processes operational workforce data, including GPS geofence verifications, attendance logs, and financial records.
+            This document outlines how MAZOR (Excellence in Every Detail) collects, safeguards, and processes operational workforce data, including GPS geofence verifications, attendance logs, and financial records.
           </p>
           <p className="text-[11px] text-slate-500 font-mono">
             Last Updated: October 2026 • Effective for all mobile PWA and administrative portals.
@@ -144,7 +144,7 @@ export default function PrivacyPolicyPage() {
 
         {/* Footer */}
         <div className="border-t border-slate-800/80 pt-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
-          <p>© 2026 Workforce CRM. All rights reserved.</p>
+          <p>© 2026 MAZOR — Excellence in Every Detail. All rights reserved.</p>
           <div className="flex items-center gap-4">
             <Link href="/" className="hover:text-slate-300 transition-colors">
               Login Portal

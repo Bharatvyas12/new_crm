@@ -40,7 +40,7 @@ export default function AdvancesPage() {
   const syncAdvancesFromCloud = async () => {
     setIsSyncing(true);
     try {
-      const data = await pullStoreFromCloud(true);
+      const data = await pullStoreFromCloud(true, true);
       if (data && Array.isArray(data.advances)) {
         setAdvances(sortAdvances(data.advances));
       } else {
@@ -63,9 +63,9 @@ export default function AdvancesPage() {
       if (data && Array.isArray(data.advances)) setAdvances(sortAdvances(data.advances));
     });
 
-    // Auto pull every 3.5s to keep PC in real-time sync with employee mobile phones
+    // Smart version-check poll every 3.5s (downloads full store only if server version changed)
     const timer = setInterval(async () => {
-      const cloud = await pullStoreFromCloud(true);
+      const cloud = await pullStoreFromCloud(false);
       if (cloud && Array.isArray(cloud.advances)) {
         setAdvances(sortAdvances(cloud.advances));
       }

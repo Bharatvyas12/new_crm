@@ -1,5 +1,5 @@
-// Workforce CRM Service Worker for PWA Offline, Quick Launch & System Push Notifications
-const CACHE_NAME = "wcrm-pwa-v6";
+// MAZOR Service Worker for PWA Offline, Quick Launch & System Push Notifications
+const CACHE_NAME = "wcrm-pwa-v7";
 const STATIC_ASSETS = [
   "/",
   "/app",
@@ -60,7 +60,7 @@ self.addEventListener("fetch", (event) => {
 // Handle background Web Push Notifications from OS / Push Service when app is closed
 self.addEventListener("push", (event) => {
   let data = {
-    title: "Workforce CRM Alert",
+    title: "MAZOR Alert",
     body: "New update on task, attendance or orders.",
     url: "/app",
     tag: "wcrm-push-" + Date.now(),
@@ -93,7 +93,7 @@ self.addEventListener("push", (event) => {
 
   event.waitUntil(
     Promise.all([
-      self.registration.showNotification(data.title || "Workforce CRM Alert", options).catch((err) => {
+      self.registration.showNotification(data.title || "MAZOR Alert", options).catch((err) => {
         console.warn("[SW] showNotification fallback error:", err);
       }),
       clients.matchAll({ type: "window", includeUncontrolled: true }).then((windowClients) => {

@@ -1121,12 +1121,17 @@ export const saveCRMStore = (
 
     // Push asynchronously to the cloud backend for cross-device sync
     if (!options?.skipCloudPush) {
-      import("./syncEngine").then((mod) => {
-        mod.pushStoreToCloud(data, {
-          deletedTaskIds: options?.deletedTaskIds,
-          deletedOrderIds: allDeleted,
-        });
-      });
+      import("./syncEngine")
+        .then((mod) => {
+          if (typeof mod?.pushStoreToCloud === "function") {
+            return mod.pushStoreToCloud(data, {
+              deletedTaskIds: options?.deletedTaskIds,
+              deletedOrderIds: allDeleted,
+            });
+          }
+          return false;
+        })
+        .catch(() => {});
     }
   } catch (err) {
     console.error("Failed to save store:", err);

@@ -198,13 +198,13 @@ export function PWAInstallPrompt() {
       {!isStandalone && showBanner && isMobile && (
         <div className="fixed top-2 inset-x-2 sm:inset-x-auto sm:left-4 sm:right-4 z-50 max-w-lg mx-auto bg-slate-900/95 backdrop-blur-md text-white p-3.5 rounded-2xl shadow-2xl border border-emerald-500/40 animate-in fade-in slide-in-from-top-3">
           <div className="flex items-center justify-between gap-3">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center shrink-0 shadow-md">
-              <Smartphone size={20} />
+            <div className="w-10 h-10 rounded-xl bg-white p-0.5 flex items-center justify-center shrink-0 shadow-md overflow-hidden">
+              <img src="/icon-192.png" alt="MAZOR" className="w-full h-full object-contain rounded-lg" />
             </div>
 
             <div className="flex-1 min-w-0">
               <h4 className="text-xs font-bold text-white tracking-tight flex items-center gap-1.5">
-                <span>{lang === "hi" ? "ऐप फोन की होम स्क्रीन पर जोड़ें" : "Add App to Mobile Home Screen"}</span>
+                <span>{lang === "hi" ? "MAZOR ऐप होम स्क्रीन पर जोड़ें" : "Add MAZOR to Home Screen"}</span>
                 <span className="px-1.5 py-0.2 bg-emerald-500/20 text-emerald-300 text-[10px] rounded-md font-mono">PWA</span>
               </h4>
               <p className="text-[11px] text-slate-300 mt-0.5 line-clamp-1">
@@ -242,14 +242,14 @@ export function PWAInstallPrompt() {
           <div className="bg-slate-900 border border-slate-700 text-white w-full max-w-sm rounded-3xl p-5 shadow-2xl space-y-4">
             <div className="flex items-center justify-between pb-2 border-b border-slate-800">
               <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
-                  <Smartphone size={18} />
+                <div className="w-8 h-8 rounded-xl bg-white p-0.5 flex items-center justify-center overflow-hidden shrink-0">
+                  <img src="/icon-192.png" alt="MAZOR" className="w-full h-full object-contain rounded-lg" />
                 </div>
                 <div>
                   <h3 className="text-sm font-bold text-white">
                     {lang === "hi" ? "फोन में ऐप कैसे जोड़ें?" : "How to Add to Home Screen"}
                   </h3>
-                  <span className="text-[10px] text-slate-400">Workforce CRM Mobile App</span>
+                  <span className="text-[10px] text-amber-300 font-semibold">MAZOR — EXCELLENCE IN EVERY DETAIL</span>
                 </div>
               </div>
               <button
