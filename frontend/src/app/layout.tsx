@@ -10,15 +10,15 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "MAZOR — EXCELLENCE IN EVERY DETAIL | Mahesh Enterprises",
   description: "MAZOR mobile-first workforce operations, attendance, tasks, orders, and payroll platform",
-  manifest: "/manifest.json",
+  manifest: "/manifest.json?v=mazor2",
   appleWebApp: {
     capable: true,
     statusBarStyle: "black-translucent",
     title: "MAZOR",
   },
   icons: {
-    icon: "/icon-192.png",
-    apple: "/apple-touch-icon.png",
+    icon: "/icon-192.png?v=mazor2",
+    apple: "/apple-touch-icon.png?v=mazor2",
   },
 };
 

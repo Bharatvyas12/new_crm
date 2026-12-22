@@ -77,7 +77,7 @@ export const translations: Translations = {
   rejected: { en: "Rejected", hi: "अस्वीकृत" },
 
   // Auth & Admin Guard
-  adminLoginTitle: { en: "Workforce CRM — Admin Security", hi: "वर्कफ़ोर्स CRM — व्यवस्थापक सुरक्षा" },
+  adminLoginTitle: { en: "MAZOR — Admin Security", hi: "MAZOR — व्यवस्थापक सुरक्षा" },
   adminLoginDesc: { en: "Please enter your administrator credentials to access the admin portal.", hi: "कृपया व्यवस्थापक पोर्टल खोलने के लिए अपनी आईडी और पासवर्ड दर्ज करें।" },
   emailAddress: { en: "Email Address", hi: "ईमेल आईडी" },
   password: { en: "Password", hi: "पासवर्ड" },

@@ -44,7 +44,7 @@ export function PWAInstallPrompt() {
     // 1. Register Service Worker for PWA compliance
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker
-        .register("/sw.js")
+        .register("/sw.js", { updateViaCache: "none" })
         .then((reg) => {
           console.log("[PWA] Service Worker registered with scope:", reg.scope);
         })
@@ -199,7 +199,7 @@ export function PWAInstallPrompt() {
         <div className="fixed top-2 inset-x-2 sm:inset-x-auto sm:left-4 sm:right-4 z-50 max-w-lg mx-auto bg-slate-900/95 backdrop-blur-md text-white p-3.5 rounded-2xl shadow-2xl border border-emerald-500/40 animate-in fade-in slide-in-from-top-3">
           <div className="flex items-center justify-between gap-3">
             <div className="w-10 h-10 rounded-xl bg-white p-0.5 flex items-center justify-center shrink-0 shadow-md overflow-hidden">
-              <img src="/icon-192.png" alt="MAZOR" className="w-full h-full object-contain rounded-lg" />
+              <img src="/icon-192.png?v=mazor2" alt="MAZOR" className="w-full h-full object-contain rounded-lg" />
             </div>
 
             <div className="flex-1 min-w-0">
@@ -243,7 +243,7 @@ export function PWAInstallPrompt() {
             <div className="flex items-center justify-between pb-2 border-b border-slate-800">
               <div className="flex items-center gap-2.5">
                 <div className="w-8 h-8 rounded-xl bg-white p-0.5 flex items-center justify-center overflow-hidden shrink-0">
-                  <img src="/icon-192.png" alt="MAZOR" className="w-full h-full object-contain rounded-lg" />
+                  <img src="/icon-192.png?v=mazor2" alt="MAZOR" className="w-full h-full object-contain rounded-lg" />
                 </div>
                 <div>
                   <h3 className="text-sm font-bold text-white">

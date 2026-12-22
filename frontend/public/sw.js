@@ -1,12 +1,12 @@
 // MAZOR Service Worker for PWA Offline, Quick Launch & System Push Notifications
-const CACHE_NAME = "wcrm-pwa-v7";
+const CACHE_NAME = "wcrm-pwa-v8";
 const STATIC_ASSETS = [
   "/",
   "/app",
-  "/manifest.json",
-  "/icon-192.png",
-  "/icon-512.png",
-  "/apple-touch-icon.png",
+  "/manifest.json?v=mazor2",
+  "/icon-192.png?v=mazor2",
+  "/icon-512.png?v=mazor2",
+  "/apple-touch-icon.png?v=mazor2",
 ];
 
 self.addEventListener("install", (event) => {
@@ -79,8 +79,8 @@ self.addEventListener("push", (event) => {
 
   const options = {
     body: data.body,
-    icon: "/icon-192.png",
-    badge: "/icon-192.png",
+    icon: "/icon-192.png?v=mazor2",
+    badge: "/icon-192.png?v=mazor2",
     vibrate: [300, 150, 300, 150, 400],
     tag: data.tag || "wcrm-" + Date.now(),
     renotify: true,
