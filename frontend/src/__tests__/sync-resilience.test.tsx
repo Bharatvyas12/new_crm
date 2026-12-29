@@ -15,6 +15,9 @@ import {
   hasPendingCloudPush,
   isSyncOfflineOrPending,
   setSyncToken,
+  clearLocalSyncStoreCache,
+  syncStoreActorContext,
+  syncLogin,
 } from "@/lib/syncEngine";
 
 describe("Employee -> Admin Cloud Sync Resilience", () => {
@@ -459,5 +462,78 @@ describe("Employee -> Admin Cloud Sync Resilience", () => {
     expect(ok).toBe(true);
     expect(oldSub.unsubscribe).toHaveBeenCalledTimes(1);
     expect(pushManager.subscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears redacted store cache on actor/role switch while preserving wcrm_device_id", () => {
+    localStorage.setItem("wcrm_device_id", "dev_keep_me");
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ _redactedForActor: "E001", employees: [] }));
+    localStorage.setItem("wcrm_store_version_v5", "42");
+    localStorage.setItem("wcrm_store_updated_at_v5", "2026-12-29T05:00:00Z");
+    localStorage.setItem("wcrm_pending_cloud_push", "1");
+
+    syncStoreActorContext("EMPLOYEE", "E001");
+    expect(localStorage.getItem(STORAGE_KEY)).toContain("_redactedForActor");
+
+    syncStoreActorContext("ADMIN", "ADMIN001");
+    expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
+    expect(localStorage.getItem("wcrm_store_version_v5")).toBeNull();
+    expect(localStorage.getItem("wcrm_store_updated_at_v5")).toBeNull();
+    expect(localStorage.getItem("wcrm_pending_cloud_push")).toBeNull();
+    expect(localStorage.getItem("wcrm_device_id")).toBe("dev_keep_me");
+
+    clearLocalSyncStoreCache();
+    expect(localStorage.getItem("wcrm_device_id")).toBe("dev_keep_me");
+  });
+
+  it("blocks Admin from pushing a _redactedForActor cache and pulls fresh unredacted store instead", async () => {
+    localStorage.setItem("wcrm_user", JSON.stringify({ role: "ADMIN", employee_id: "ADMIN001" }));
+    localStorage.setItem("wcrm_store_version_v5", "10");
+
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        version: 11,
+        updated_at: "2026-12-29T06:00:00Z",
+        data: {
+          ...getCRMStore(),
+          employees: [{ id: "1", code: "E001", name: "Bharat vyas", baseSalary: 35000 }],
+        },
+      }),
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const redactedStore = {
+      ...getCRMStore(),
+      _redactedForActor: "E001",
+      employees: [{ id: "1", code: "E001", name: "Bharat vyas" } as any],
+    };
+
+    const ok = await pushStoreToCloud(redactedStore);
+    expect(ok).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toContain("/sync/store");
+    expect(((fetchMock.mock.calls[0][1] as RequestInit)?.method || "GET").toUpperCase()).toBe("GET");
+    const refreshed = getCRMStore();
+    expect(refreshed._redactedForActor).toBeUndefined();
+    expect(refreshed.employees[0].baseSalary).toBe(35000);
+  });
+
+  it("surfaces explicit accountInactive status on 403 ACCOUNT_INACTIVE from syncLogin", async () => {
+    global.fetch = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 403,
+      json: async () => ({
+        detail: {
+          code: "ACCOUNT_INACTIVE",
+          message: "Your account is currently Inactive. Contact Admin.",
+        },
+      }),
+    }) as unknown as typeof fetch;
+
+    const res = await syncLogin({ identifier: "E099", password: "Pass@1" });
+    expect(res.ok).toBe(false);
+    expect(res.accountInactive).toBe(true);
+    expect(res.message).toContain("Inactive");
   });
 });

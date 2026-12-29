@@ -543,3 +543,140 @@ def test_sync_backdoors_removed_change_password_and_employee_self_actions(isolat
     assert clamp_approve.status_code == 200
     lv_p2 = next(l for l in sync._store_cache["leaves"] if l["id"] == "lv-e1-p2")
     assert lv_p2["status"] == "PENDING"
+
+
+def test_redacted_employee_merge_protection_login_passes_and_noop_postgres_skip(isolated_sync_http, monkeypatch):
+    client, store = isolated_sync_http
+
+    # Seed E001 with custom password & financials, plus an employee named "Hemant" above E001 and an Inactive employee E099
+    store["employees"] = [
+        {
+            "id": "99",
+            "code": "E099",
+            "name": "Hemant Inactive",
+            "email": "hemant@shop.com",
+            "phone": "9000000099",
+            "department": "Operations",
+            "status": "Inactive",
+            "baseSalary": 18000,
+            "initialPassword": "Inact@99",
+        },
+        {
+            "id": "1",
+            "code": "E001",
+            "name": "Bharat vyas",
+            "email": "bharat@shop.com",
+            "phone": "9876543210",
+            "department": "Operations",
+            "status": "Active",
+            "baseSalary": 35000,
+            "bankAccount": "123456789012",
+            "bankIfsc": "SBIN0001234",
+            "upiId": "bharat@upi",
+            "initialPassword": "Custom@E001",
+        },
+        {
+            "id": "2",
+            "code": "E002",
+            "name": "Somesh Sharma",
+            "email": "somesh@shop.com",
+            "phone": "9876500002",
+            "department": "Operations",
+            "status": "Active",
+            "baseSalary": 25000,
+            "bankAccount": "999888777666",
+            "bankIfsc": "HDFC0004321",
+            "initialPassword": "Somesh@02",
+        },
+    ]
+
+    # 1. Inactive employee returns explicit 403 ACCOUNT_INACTIVE
+    inact_res = client.post(
+        "/api/v1/sync/login",
+        json={"identifier": "E099", "password": "Inact@99", "deviceId": "dev-inact"},
+    )
+    assert inact_res.status_code == 403
+    assert inact_res.json()["detail"]["code"] == "ACCOUNT_INACTIVE"
+
+    # 2. Both E001 and emp001 match exact E001 (even with "Hemant" above in list) & verify custom password
+    for ident in ("E001", "emp001"):
+        login_res = client.post(
+            "/api/v1/sync/login",
+            json={"identifier": ident, "password": "Custom@E001", "deviceId": "dev-e001"},
+        )
+        assert login_res.status_code == 200
+        assert login_res.json()["role"] == "EMPLOYEE"
+        assert login_res.json()["user"]["employee_id"] == "E001"
+
+    emp_token = client.post(
+        "/api/v1/sync/login",
+        json={"identifier": "E001", "password": "Custom@E001", "deviceId": "dev-e001"},
+    ).json()["syncToken"]
+
+    # 3. Employee GET /sync/store includes _redactedForActor and strips sensitive fields
+    emp_view = client.get("/api/v1/sync/store", headers={"X-Sync-Token": emp_token}).json()["data"]
+    assert emp_view["_redactedForActor"] == "E001"
+    redacted_e002 = next(e for e in emp_view["employees"] if e["code"] == "E002")
+    assert "baseSalary" not in redacted_e002
+    assert "bankAccount" not in redacted_e002
+    assert "initialPassword" not in redacted_e002
+
+    # 4. Admin login + stale redacted cache POST -> 409 STALE_REDACTED_CACHE and zero wipe
+    adm_token = client.post(
+        "/api/v1/sync/login",
+        json={"identifier": "admin@crm.com", "password": "admin123", "deviceId": "dev-adm"},
+    ).json()["syncToken"]
+
+    stale_push = client.post(
+        "/api/v1/sync/store",
+        headers={"X-Sync-Token": adm_token},
+        json={"data": emp_view},
+    )
+    assert stale_push.status_code == 409
+    assert stale_push.json()["detail"]["code"] == "STALE_REDACTED_CACHE"
+
+    # 5. Direct _merge_item_lists protection even without _redactedForActor flag; deliberate 0 stays allowed
+    redacted_list = [
+        {"id": "1", "code": "E001", "name": "Bharat vyas", "initialPassword": ""},
+        {"id": "2", "code": "E002", "name": "Somesh Sharma"},
+    ]
+    merged_emps = sync._merge_item_lists(store["employees"], redacted_list, key_field="code")
+    m1 = next(e for e in merged_emps if e["code"] == "E001")
+    m2 = next(e for e in merged_emps if e["code"] == "E002")
+    assert m1["baseSalary"] == 35000
+    assert m1["initialPassword"] == "Custom@E001"
+    assert m2["baseSalary"] == 25000
+    assert m2["bankAccount"] == "999888777666"
+    assert m2["initialPassword"] == "Somesh@02"
+
+    deliberate_zero = [{"id": "2", "code": "E002", "name": "Somesh Sharma", "baseSalary": 0}]
+    merged_zero = sync._merge_item_lists(store["employees"], deliberate_zero, key_field="code")
+    assert next(e for e in merged_zero if e["code"] == "E002")["baseSalary"] == 0
+
+    # 6. No-op Postgres write skip on duplicate /sync/push-subscribe and unchanged POST /sync/store
+    save_calls = []
+
+    async def count_save(*args, **kwargs):
+        save_calls.append(True)
+        return True
+
+    monkeypatch.setattr(sync, "save_store_to_postgres", count_save)
+    sub_body = {
+        "employeeCode": "E001",
+        "subscription": {"endpoint": "https://fcm.googleapis.com/same-ep", "keys": {"p256dh": "k1", "auth": "a1"}},
+    }
+    first_sub = client.post("/api/v1/sync/push-subscribe", headers={"X-Sync-Token": emp_token}, json=sub_body)
+    assert first_sub.status_code == 200
+    assert len(save_calls) == 1
+
+    dup_sub = client.post("/api/v1/sync/push-subscribe", headers={"X-Sync-Token": emp_token}, json=sub_body)
+    assert dup_sub.status_code == 200
+    assert dup_sub.json().get("unchanged") is True
+    assert len(save_calls) == 1
+
+    admin_full = client.get("/api/v1/sync/store", headers={"X-Sync-Token": adm_token}).json()["data"]
+    noop_push = client.post("/api/v1/sync/store", headers={"X-Sync-Token": adm_token}, json={"data": admin_full})
+    assert noop_push.status_code == 200
+    assert noop_push.json().get("unchanged") is True
+    assert len(save_calls) == 1
+

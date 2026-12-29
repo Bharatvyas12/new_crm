@@ -672,6 +672,34 @@ def build_sync_audit_entries(
     return new_entries
 
 
+PROTECTED_EMPLOYEE_KEYS = (
+    "baseSalary",
+    "bankAccount",
+    "bankIfsc",
+    "upiId",
+    "initialPassword",
+    "phone",
+    "email",
+)
+
+_SYNC_DIFF_KEYS = (
+    "settings",
+    "employees",
+    "activeShifts",
+    "orders",
+    "tasks",
+    "attendance",
+    "corrections",
+    "leaves",
+    "advances",
+    "ledger",
+    "complaints",
+    "roles",
+    "deletedOrderIds",
+    "auditLogs",
+)
+
+
 def _merge_item_lists(existing_list: list, incoming_list: list, key_field: str = "id", deleted_ids: Optional[list] = None) -> list:
     """
     Intelligently merges two lists of dicts by ID without losing data from either device.
@@ -709,6 +737,15 @@ def _merge_item_lists(existing_list: list, incoming_list: list, key_field: str =
                             continue
 
                         item = dict(item)
+                        if key_field == "code":
+                            # Never allow redacted or partial employee payloads to wipe sensitive server fields
+                            for pkey in PROTECTED_EMPLOYEE_KEYS:
+                                if pkey not in item or item.get(pkey) is None:
+                                    if pkey in existing_item and existing_item.get(pkey) is not None:
+                                        item[pkey] = existing_item[pkey]
+                                elif pkey == "initialPassword" and str(item.get(pkey) or "").strip() == "":
+                                    if str(existing_item.get(pkey) or "").strip() != "":
+                                        item[pkey] = existing_item[pkey]
                         # Preserve existing server media when client prunes old heavy base64 images
                         if "receiptPhoto" in existing_item and (
                             not item.get("receiptPhoto") or item.get("receiptPhoto") in ("__synced_media__", "uploaded_slip.jpg")
@@ -1233,6 +1270,22 @@ async def subscribe_to_push(payload: PushSubscriptionPayload, request: Request):
                     "count": len(_push_subscriptions),
                 }
 
+            existing_sub = _push_subscriptions.get(endpoint)
+            if (
+                not payload.forceRefresh
+                and not is_known_dead
+                and isinstance(existing_sub, dict)
+                and existing_sub.get("employeeCode") == norm_code
+                and existing_sub.get("subscription") == payload.subscription
+                and int(existing_sub.get("consecutiveFailures") or 0) == 0
+            ):
+                return {
+                    "status": "subscribed",
+                    "employeeCode": norm_code,
+                    "count": len(_push_subscriptions),
+                    "unchanged": True,
+                }
+
             _pruned_push_endpoints.discard(endpoint)
             if isinstance(dead_map, dict):
                 dead_map.pop(endpoint, None)
@@ -1603,7 +1656,10 @@ def _redact_store_for_actor(store_data: Dict[str, Any], actor: Dict[str, Any]) -
     caller_code = (actor.get("code") or "").strip().upper()
 
     if is_admin:
+        clean.pop("_redactedForActor", None)
         return clean
+
+    clean["_redactedForActor"] = caller_code
 
     # Redact employee sensitive fields for non-admins
     redacted_employees = []
@@ -1839,6 +1895,8 @@ async def sync_login(payload: SyncLoginPayload, background_tasks: BackgroundTask
 
         matched = None
         input_digits = "".join(ch for ch in clean_input_id if ch.isdigit())
+
+        # Pass 1: Strict exact match across the entire employees list (code, email, or exact 10-digit phone)
         for emp in employees:
             if not isinstance(emp, dict):
                 continue
@@ -1846,24 +1904,48 @@ async def sync_login(payload: SyncLoginPayload, background_tasks: BackgroundTask
             clean_emp_code = "".join(ch for ch in emp_code if ch not in (" ", "-", "_"))
             emp_email = str(emp.get("email") or "").lower().strip()
             emp_phone = "".join(ch for ch in str(emp.get("phone") or "") if ch.isdigit())
-            emp_name = str(emp.get("name") or "").lower().strip()
-            emp_digits = "".join(ch for ch in clean_emp_code if ch.isdigit())
 
             if clean_emp_code == clean_input_id or emp_code == input_id:
                 matched = emp
                 break
-            if input_digits and emp_digits and int(input_digits) == int(emp_digits):
-                if clean_input_id.isdigit() or (clean_input_id and clean_emp_code and clean_input_id[0] == clean_emp_code[0]):
-                    matched = emp
-                    break
-            if emp_email and (emp_email == input_id or emp_email.startswith(input_id)):
+            if emp_email and emp_email == input_id:
                 matched = emp
                 break
-            if emp_phone and len(input_digits) >= 6:
-                if emp_phone.endswith(input_digits[-10:]) or input_digits.endswith(emp_phone[-10:]):
+            if emp_phone and len(input_digits) >= 10 and len(emp_phone) >= 10 and emp_phone[-10:] == input_digits[-10:]:
+                matched = emp
+                break
+
+        # Pass 2A: Fuzzy code digits+prefix (e.g. emp001 -> E001), email prefix, or >=6-digit phone suffix
+        if matched is None:
+            for emp in employees:
+                if not isinstance(emp, dict):
+                    continue
+                emp_code = str(emp.get("code") or "").lower().strip()
+                clean_emp_code = "".join(ch for ch in emp_code if ch not in (" ", "-", "_"))
+                emp_email = str(emp.get("email") or "").lower().strip()
+                emp_phone = "".join(ch for ch in str(emp.get("phone") or "") if ch.isdigit())
+                emp_digits = "".join(ch for ch in clean_emp_code if ch.isdigit())
+
+                if input_digits and emp_digits and int(input_digits) == int(emp_digits):
+                    if clean_input_id.isdigit() or (clean_input_id and clean_emp_code and clean_input_id[0] == clean_emp_code[0]):
+                        matched = emp
+                        break
+                if emp_email and emp_email.startswith(input_id):
                     matched = emp
                     break
-            if emp_name:
+                if emp_phone and len(input_digits) >= 6:
+                    if emp_phone.endswith(input_digits[-10:]) or input_digits.endswith(emp_phone[-10:]):
+                        matched = emp
+                        break
+
+        # Pass 2B: Full or partial employee name fallback (only after code/email/phone checks find nothing)
+        if matched is None:
+            for emp in employees:
+                if not isinstance(emp, dict):
+                    continue
+                emp_name = str(emp.get("name") or "").lower().strip()
+                if not emp_name:
+                    continue
                 if emp_name == input_id or emp_name.replace(" ", "") == clean_input_id:
                     matched = emp
                     break
@@ -1871,7 +1953,7 @@ async def sync_login(payload: SyncLoginPayload, background_tasks: BackgroundTask
                 if any(len(p) >= 3 and (p.startswith(clean_input_id) or clean_input_id.startswith(p)) for p in parts):
                     matched = emp
                     break
-                if len(clean_input_id) >= 3 and emp_name.includes(clean_input_id) if hasattr(emp_name, "includes") else clean_input_id in emp_name:
+                if len(clean_input_id) >= 3 and (clean_input_id in emp_name or clean_input_id in emp_name.replace(" ", "")):
                     matched = emp
                     break
 
@@ -1901,9 +1983,18 @@ async def sync_login(payload: SyncLoginPayload, background_tasks: BackgroundTask
                 },
             }
 
+        if matched and str(matched.get("status") or "Active").strip().lower() == "inactive":
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "ACCOUNT_INACTIVE",
+                    "message": "Your account is currently Inactive. Contact Admin.",
+                },
+            )
+
         # Strict employee credential check (no hardcoded backdoor PINs/codes/phone digits)
         emp_record = None
-        if matched and str(matched.get("status") or "Active").strip().lower() != "inactive":
+        if matched:
             valid_pass = str(matched.get("initialPassword") or "Emp@2026").strip()
             if input_pass == valid_pass:
                 emp_record = {
@@ -2113,9 +2204,29 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
 
     async with _store_lock:
         await load_store_from_postgres()
+        incoming_redacted_actor = incoming.get("_redactedForActor")
+        if incoming_redacted_actor and actor.get("role") == "ADMIN":
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "STALE_REDACTED_CACHE",
+                    "message": "Browser held an employee-redacted store cache. Refreshing Admin store before saving.",
+                },
+            )
         incoming_copy = json.loads(json.dumps(incoming))
+        incoming_copy.pop("_redactedForActor", None)
+        if incoming_redacted_actor:
+            for priv_key in ("employees", "settings", "roles", "ledger", "auditLogs"):
+                incoming_copy.pop(priv_key, None)
         _enforce_employee_sync_guards(incoming_copy, _store_cache, actor)
         incoming = incoming_copy
+
+        prev_digest = json.dumps(
+            {k: _store_cache.get(k) for k in _SYNC_DIFF_KEYS},
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
 
         prev_store_snapshot = {
             "orders": list(_store_cache.get("orders", [])),
@@ -2241,6 +2352,22 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
         )
         if auto_audit_items:
             merged["auditLogs"] = _merge_audit_logs(merged.get("auditLogs", []), auto_audit_items)
+
+        after_digest = json.dumps(
+            {k: merged.get(k) for k in _SYNC_DIFF_KEYS},
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        if not auto_audit_items and prev_digest == after_digest:
+            redacted_result = _redact_store_for_actor(_store_cache, actor)
+            return {
+                "status": "ok",
+                "version": _store_version,
+                "updated_at": _store_updated_at,
+                "data": redacted_result,
+                "unchanged": True,
+            }
 
         _store_cache = merged
         _store_version += 1

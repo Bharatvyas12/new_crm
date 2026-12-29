@@ -2,7 +2,7 @@
 
 import React, { createContext, useContext, useState, ReactNode, useEffect } from "react";
 import { clearActiveSessionInStore } from "@/lib/store";
-import { releaseSessionLock, setSyncToken } from "@/lib/syncEngine";
+import { releaseSessionLock, setSyncToken, clearLocalSyncStoreCache, syncStoreActorContext } from "@/lib/syncEngine";
 
 export type User = {
   id: string;
@@ -44,6 +44,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       localStorage.removeItem("wcrm_user");
       localStorage.removeItem("wcrm_session_id");
       localStorage.removeItem("wcrm_lock_verified");
+      clearLocalSyncStoreCache();
       setUser(null);
     };
     window.addEventListener("wcrm_auth_expired", handleExpired);
@@ -51,6 +52,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const login = (newUser: User) => {
+    syncStoreActorContext(newUser.role, newUser.employee_id || newUser.id);
     setUser(newUser);
     localStorage.setItem("wcrm_user", JSON.stringify(newUser));
     if (newUser.sessionId) {
@@ -82,11 +84,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     setUser(null);
 
-    // Release device lock on server while sync token is still available, then clear token
+    // Release device lock on server while sync token is still available, then clear local store cache & token
     if (activeUser && activeUser.role !== "ADMIN" && empCode && !empCode.startsWith("ADMIN")) {
-      clearActiveSessionInStore(empCode);
+      clearActiveSessionInStore(empCode, { skipCloudPush: true });
       await releaseSessionLock({ employeeCode: empCode, sessionId });
     }
+    clearLocalSyncStoreCache();
     setSyncToken(null);
   };
 

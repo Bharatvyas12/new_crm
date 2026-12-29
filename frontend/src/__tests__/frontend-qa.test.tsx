@@ -14,6 +14,7 @@ import { ComplaintStatusBadge } from "@/components/ui/complaint-status-badge";
 import LeavesPage from "@/app/admin/leaves/page";
 import SettingsPage from "@/app/admin/settings/page";
 import AdminAttendanceRegisterPage from "@/app/admin/attendance/page";
+import ReportsPage from "@/app/admin/reports/page";
 
 vi.mock("@/lib/syncEngine", () => ({
   pullStoreFromCloud: vi.fn(async () => null),
@@ -362,5 +363,47 @@ describe("Frontend QA & UX Suite", () => {
     const live = getEmployeeLiveStatus(getCRMStore(), "E001", "Bharat vyas");
     expect(live.shiftState).toBe("NOT_STARTED");
     expect(live.shift).toBeNull();
+  });
+
+  it("Reports: uses 0 instead of fake 20000 fallback when employee baseSalary is 0", () => {
+    const todayStr = new Date().toLocaleDateString("en-US", {
+      month: "short",
+      day: "2-digit",
+      year: "numeric",
+    });
+    localStorage.setItem(
+      "wcrm_unified_store_v5",
+      JSON.stringify({
+        employees: [
+          {
+            id: "1",
+            code: "E001",
+            name: "Bharat vyas",
+            department: "Operations",
+            status: "Active",
+            baseSalary: 0,
+          },
+        ],
+        attendance: Array.from({ length: 10 }, (_, idx) => ({
+          id: `att-${idx}`,
+          employeeCode: "E001",
+          employeeName: "Bharat vyas",
+          department: "Operations",
+          date: todayStr,
+          checkIn: "09:00 AM",
+          checkOut: "07:00 PM",
+          workedHours: 10,
+          overtimeHours: 0,
+          classification: "FULL_DAY",
+          status: "Present",
+          distanceM: 0,
+        })),
+      })
+    );
+
+    render(<ReportsPage />);
+    expect(screen.queryByText(/7,690/)).toBeNull();
+    expect(screen.queryByText(/20,000/)).toBeNull();
+    expect(screen.getAllByText(/₹0/).length).toBeGreaterThan(0);
   });
 });

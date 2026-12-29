@@ -40,7 +40,10 @@ export const registerActiveSessionInStore = (
   return sessionItem;
 };
 
-export const clearActiveSessionInStore = (employeeCode: string) => {
+export const clearActiveSessionInStore = (
+  employeeCode: string,
+  options?: { skipCloudPush?: boolean }
+) => {
   if (!employeeCode) return;
   const store = getCRMStore();
   if (!store.activeSessions) return;
@@ -50,7 +53,7 @@ export const clearActiveSessionInStore = (employeeCode: string) => {
       delete store.activeSessions[key];
     }
   }
-  saveCRMStore(store);
+  saveCRMStore(store, { skipCloudPush: options?.skipCloudPush });
 };
 
 // Internal helper to update shift activity timestamp within an active store mutation
@@ -532,6 +535,7 @@ export interface CRMStoreData {
   auditLogs?: AuditLogEntry[];
   deletedOrderIds?: string[];
   deletedTaskIds?: string[];
+  _redactedForActor?: string;
 }
 
 export interface AuditLogEntry {

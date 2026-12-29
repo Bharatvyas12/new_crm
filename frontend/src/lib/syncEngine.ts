@@ -9,6 +9,8 @@ const UPDATED_AT_KEY = "wcrm_store_updated_at_v5";
 const SYNC_TOKEN_KEY = "wcrm_sync_token";
 const DEVICE_ID_KEY = "wcrm_device_id";
 const PENDING_PUSH_KEY = "wcrm_pending_cloud_push";
+const ACTOR_ROLE_KEY = "wcrm_store_actor_role";
+const ACTOR_CODE_KEY = "wcrm_store_actor_code";
 let isSyncing = false;
 let hasCompletedCloudPull = false;
 let lastFullPullAt = 0;
@@ -35,6 +37,65 @@ const setPendingCloudPush = (pending: boolean) => {
 
 export const hasCloudSyncedThisSession = (): boolean => hasCompletedCloudPull;
 export const isSyncOfflineOrPending = (): boolean => !isCloudOnline || !lastPushSucceeded || hasPendingCloudPush();
+
+export const clearLocalSyncStoreCache = (): void => {
+  if (typeof window === "undefined") return;
+  try {
+    [
+      STORAGE_KEY,
+      "wcrm_crm_store_v5",
+      VERSION_KEY,
+      UPDATED_AT_KEY,
+      PENDING_PUSH_KEY,
+      ACTOR_ROLE_KEY,
+      ACTOR_CODE_KEY,
+    ].forEach((k) => {
+      try {
+        localStorage.removeItem(k);
+      } catch {}
+    });
+  } catch {}
+  hasCompletedCloudPull = false;
+  lastFullPullAt = 0;
+  lastKnownUpdatedAt = "";
+};
+
+export const syncStoreActorContext = (role?: string | null, code?: string | null): void => {
+  if (typeof window === "undefined") return;
+  const normRole = String(role || "").trim().toUpperCase();
+  const normCode = String(code || "").trim().toUpperCase();
+  if (!normRole && !normCode) return;
+
+  try {
+    const prevRole = String(localStorage.getItem(ACTOR_ROLE_KEY) || "").trim().toUpperCase();
+    const prevCode = String(localStorage.getItem(ACTOR_CODE_KEY) || "").trim().toUpperCase();
+    const roleChanged = Boolean(prevRole && normRole && prevRole !== normRole);
+    const codeChanged = Boolean(prevCode && normCode && prevCode !== normCode);
+
+    if (roleChanged || codeChanged) {
+      clearLocalSyncStoreCache();
+    } else if (normRole === "ADMIN") {
+      // Never allow an Admin session to keep an employee-redacted store cached locally
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw && raw.includes('"_redactedForActor"')) {
+        clearLocalSyncStoreCache();
+      }
+    }
+
+    if (normRole) localStorage.setItem(ACTOR_ROLE_KEY, normRole);
+    if (normCode) localStorage.setItem(ACTOR_CODE_KEY, normCode);
+  } catch {}
+};
+
+const getStoredAuthUser = (): { role?: string; employee_id?: string; id?: string } | null => {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem("wcrm_user");
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+};
 
 export const getOrCreateDeviceId = (): string => {
   if (typeof window === "undefined") return "";
@@ -210,6 +271,23 @@ const executePushStoreToCloud = async (
   lastPushError = null;
   setPendingCloudPush(true);
 
+  const authUser = getStoredAuthUser();
+  const currentActorRole = String(authUser?.role || "").trim().toUpperCase();
+  if (storeData?._redactedForActor && currentActorRole === "ADMIN") {
+    // Block redacted Employee payload from ever overwriting Admin/server employee fields; pull unredacted Admin store first
+    try {
+      localStorage.removeItem(VERSION_KEY);
+      localStorage.removeItem(UPDATED_AT_KEY);
+    } catch {}
+    setPendingCloudPush(false);
+    lastPushError = {
+      status: 409,
+      message: "Refreshing unredacted Admin data from cloud before saving.",
+    };
+    await pullStoreFromCloud(true, true);
+    return false;
+  }
+
   try {
     const baseUrl = getApiBaseUrl();
     const currentVersion = getLocalStoreVersion();
@@ -330,8 +408,19 @@ const executePushStoreToCloud = async (
       typeof errBody?.detail === "string"
         ? errBody.detail
         : errBody?.detail?.message || `Sync rejected (HTTP ${response.status})`;
+    const errCode = typeof errBody?.detail === "object" ? errBody?.detail?.code : undefined;
     lastPushError = { status: response.status, message: errDetail };
     isCloudOnline = response.status < 500;
+
+    if (response.status === 409 && errCode === "STALE_REDACTED_CACHE") {
+      try {
+        localStorage.removeItem(VERSION_KEY);
+        localStorage.removeItem(UPDATED_AT_KEY);
+      } catch {}
+      setPendingCloudPush(false);
+      await pullStoreFromCloud(true, true);
+      return false;
+    }
 
     // Auto-recover if a pre-fix shift (no verifiedViaQR & no GPS coords) blocked an unrelated Task/Leave/Order push
     if (
@@ -773,6 +862,18 @@ export const pullStoreFromCloud = async (force: boolean = false, bypassThrottle:
         payload.data.locationResponses = payload.data.locationResponses || {};
 
         // Save safely merged store to local storage
+        const curAuth = getStoredAuthUser();
+        const curAuthRole = String(curAuth?.role || "").trim().toUpperCase();
+        const curAuthCode = String(curAuth?.employee_id || curAuth?.id || "").trim().toUpperCase();
+        if (curAuthRole === "ADMIN" && payload.data._redactedForActor) {
+          // Refuse to persist employee-redacted data under an Admin session
+          isSyncing = false;
+          return null;
+        }
+        try {
+          if (curAuthRole) localStorage.setItem(ACTOR_ROLE_KEY, curAuthRole);
+          if (curAuthCode) localStorage.setItem(ACTOR_CODE_KEY, curAuthCode);
+        } catch {}
         localStorage.setItem(STORAGE_KEY, JSON.stringify(payload.data));
 
         // Detect updates across Orders, Tasks, Shifts, Leaves, Advances, Corrections & Complaints
@@ -1170,6 +1271,7 @@ export interface SyncLoginResult {
   ok: boolean;
   conflict?: boolean;
   invalidCredentials?: boolean;
+  accountInactive?: boolean;
   networkError?: boolean;
   syncToken?: string;
   sessionId?: string;
@@ -1228,6 +1330,14 @@ export const syncLogin = async (params: {
         deviceName: detail.deviceName || "another device",
         loggedInAt: detail.loggedInAt || "",
         message: detail.message || "Account already active on another device.",
+      };
+    }
+    if (res.status === 403) {
+      const detail = body?.detail && typeof body.detail === "object" ? body.detail : {};
+      return {
+        ok: false,
+        accountInactive: detail.code === "ACCOUNT_INACTIVE",
+        message: detail.message || (typeof body?.detail === "string" ? body.detail : "Account is inactive."),
       };
     }
     if (res.status === 401 || res.status === 400) {

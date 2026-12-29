@@ -13,6 +13,7 @@ import {
   pullStoreFromCloud,
   getSyncToken,
   getOrCreateDeviceId,
+  syncStoreActorContext,
 } from "@/lib/syncEngine";
 import { unlockAudio, ensureWebPushSubscribed } from "@/lib/phoneNotifications";
 import { ArrowRight, ShieldCheck, AlertTriangle, RefreshCw, Loader2 } from "lucide-react";
@@ -93,6 +94,12 @@ export default function LoginPage() {
             ? `यह अकाउंट पहले से "${res.deviceName || "अन्य डिवाइस"}" पर लॉगिन है${formattedTime ? ` (${formattedTime})` : ""}। पहले उस डिवाइस से लॉग आउट करें या एडमिन से अनलॉक कराएं।`
             : `Account is already active on "${res.deviceName || "another device"}"${formattedTime ? ` (since ${formattedTime})` : ""}. Log out from Device 1 first or ask Admin to unlock.`
         );
+      } else if (res.accountInactive) {
+        setErrorMessage(
+          lang === "hi"
+            ? "आपका अकाउंट अभी निष्क्रिय (Inactive) है। कृपया एडमिन से संपर्क करें।"
+            : res.message || "Your account is currently Inactive. Contact Admin."
+        );
       } else if (res.networkError) {
         setErrorMessage(
           lang === "hi"
@@ -113,9 +120,10 @@ export default function LoginPage() {
       if (typeof window !== "undefined") {
         sessionStorage.setItem("wcrm_admin_unlocked", "true");
       }
+      syncStoreActorContext("ADMIN", res.user.employee_id || res.user.id);
       login(res.user);
       void ensureWebPushSubscribed("ADMIN");
-      void pullStoreFromCloud(false);
+      await pullStoreFromCloud(true, true);
       router.push("/admin");
       return;
     }
@@ -123,6 +131,7 @@ export default function LoginPage() {
     if (res.sessionId && typeof window !== "undefined") {
       localStorage.setItem("wcrm_lock_verified", res.sessionId);
     }
+    syncStoreActorContext(res.role || "EMPLOYEE", res.user.employee_id || res.user.id);
     registerActiveSessionInStore(
       {
         employeeCode: res.user.employee_id,
@@ -135,7 +144,7 @@ export default function LoginPage() {
     );
     login(res.user);
     void ensureWebPushSubscribed(res.user.employee_id);
-    void pullStoreFromCloud(false);
+    await pullStoreFromCloud(true, true);
     router.push("/app");
   };
 

@@ -37,7 +37,7 @@ import { useLanguage } from "@/lib/i18n";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { NotificationCenter } from "@/components/NotificationCenter";
 import { getCRMStore, subscribeToCRMStore, getInactiveStaffList, CRMStoreData } from "@/lib/store";
-import { initCloudSync, pullStoreFromCloud, syncLogin, getSyncToken } from "@/lib/syncEngine";
+import { initCloudSync, pullStoreFromCloud, syncLogin, getSyncToken, syncStoreActorContext } from "@/lib/syncEngine";
 import { ensureWebPushSubscribed, unlockAudio } from "@/lib/phoneNotifications";
 
 type NavBadgeInfo = { count?: number; dot: boolean };
@@ -230,9 +230,20 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           unlocked = false;
         }
         setIsAdminUnlocked(unlocked);
+        if (unlocked) {
+          let storedAdminCode = "ADMIN001";
+          try {
+            const rawAuth = localStorage.getItem("wcrm_user");
+            const parsed = rawAuth ? JSON.parse(rawAuth) : null;
+            if (parsed?.employee_id || parsed?.id) {
+              storedAdminCode = String(parsed.employee_id || parsed.id);
+            }
+          } catch {}
+          syncStoreActorContext("ADMIN", storedAdminCode);
+        }
         initCloudSync();
         if (unlocked) {
-          void pullStoreFromCloud(false);
+          void pullStoreFromCloud(true, true);
           void ensureWebPushSubscribed("ADMIN");
         }
       });
@@ -297,9 +308,10 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
       if (syncRes.ok && syncRes.role === "ADMIN" && syncRes.user) {
         sessionStorage.setItem("wcrm_admin_unlocked", "true");
         setIsAdminUnlocked(true);
-        void ensureWebPushSubscribed("ADMIN");
-        void pullStoreFromCloud(false);
+        syncStoreActorContext("ADMIN", syncRes.user.employee_id || syncRes.user.id);
         login(syncRes.user);
+        void ensureWebPushSubscribed("ADMIN");
+        await pullStoreFromCloud(true, true);
         setIsSubmitting(false);
         return;
       }

@@ -125,7 +125,7 @@ function computeEmployeeReport(
 ): EmployeeReportData {
   const empCode = (emp.code || "").trim().toUpperCase();
   const empName = (emp.name || "").trim().toLowerCase();
-  const shopDailyHours = Number(store.settings?.requiredDailyHours) || 9;
+  const shopDailyHours = Number(store.settings?.requiredDailyHours) || 10;
 
   // 1. Attendance & Hours filtered by period
   const empAttendance = (store.attendance || []).filter((a) => {
@@ -229,10 +229,15 @@ function computeEmployeeReport(
   const tasksTotal = empTasks.length;
   const tasksCompleted = empTasks.filter((t) => t.status === "Completed").length;
 
-  // 4. Financials & Advances filtered by period
-  const baseSalary = Number(emp.baseSalary) || 20000;
-  const dailyRate = Math.round(baseSalary / 26);
-  const hourlyRate = Math.round(dailyRate / shopDailyHours);
+  // 4. Financials & Advances filtered by period (aligned with Payroll monthly day divisor, no fake fallback)
+  const baseSalary = Number(emp.baseSalary) || 0;
+  const nowRef = new Date();
+  const daysInTargetMonth =
+    period === "Last Month"
+      ? new Date(nowRef.getFullYear(), nowRef.getMonth(), 0).getDate()
+      : new Date(nowRef.getFullYear(), nowRef.getMonth() + 1, 0).getDate();
+  const dailyRate = daysInTargetMonth > 0 ? Math.round(baseSalary / daysInTargetMonth) : 0;
+  const hourlyRate = shopDailyHours > 0 ? Math.round(dailyRate / shopDailyHours) : 0;
   const overtimePay = Math.round(overtimeHours * (hourlyRate * 1.5));
   const totalEarned = daysPresent > 0 ? Math.round(daysPresent * dailyRate + overtimePay) : 0;
 
