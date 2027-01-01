@@ -74,6 +74,8 @@ export default function SettingsPage() {
     data: Record<string, unknown>;
   } | null>(null);
   const [restorePhrase, setRestorePhrase] = useState("");
+  const [resetPhrase, setResetPhrase] = useState("");
+  const [isResettingCloud, setIsResettingCloud] = useState(false);
   const backupFileInputRef = React.useRef<HTMLInputElement>(null);
 
   const markDirty = (field: string) => {
@@ -224,24 +226,51 @@ export default function SettingsPage() {
       resetCRMStoreToClean();
       setConfirmModal(null);
       window.location.reload();
-    } else if (confirmModal === "RESET_CLOUD") {
-      setConfirmModal(null);
-      try {
-        const { getApiBaseUrl, getSyncToken } = await import("@/lib/syncEngine");
-        const token = getSyncToken();
-        const res = await fetch(`${getApiBaseUrl()}/sync/reset`, {
-          method: "POST",
-          headers: token ? { "X-Sync-Token": token } : {},
+    }
+  };
+
+  const handleExecuteFreshStartReset = async () => {
+    if (resetPhrase.trim().toUpperCase() !== "RESET") return;
+    setIsResettingCloud(true);
+    try {
+      const { getApiBaseUrl, getSyncToken, setLocalStoreVersion, DIRECT_RENDER_URL } = await import("@/lib/syncEngine");
+      const token = getSyncToken();
+      if (!token) {
+        showToast("⚠️ Admin sync token missing — please re-login first.", { type: "error" });
+        return;
+      }
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Sync-Token": token,
+      };
+      const bodyStr = JSON.stringify({ mode: "FRESH_START", confirmPhrase: "RESET" });
+      let res = await fetch(`${getApiBaseUrl()}/sync/reset`, { method: "POST", headers, body: bodyStr }).catch(() => null);
+      if ((!res || res.status >= 502) && DIRECT_RENDER_URL) {
+        res = await fetch(`${DIRECT_RENDER_URL}/sync/reset`, { method: "POST", headers, body: bodyStr }).catch(() => null);
+      }
+      if (!res || !res.ok) {
+        const errBody = await res?.json().catch(() => ({}));
+        showToast(`⚠️ Fresh Start Reset failed: ${errBody?.detail || res?.statusText || "Server error"}`, {
+          type: "error",
         });
-        if (res.ok) {
-          resetCRMStoreToClean();
-          showToast("✓ Cloud and local database reset to clean state!");
-          setTimeout(() => window.location.reload(), 800);
-          return;
-        }
-      } catch {}
-      resetCRMStoreToClean();
-      showToast("✓ Local database reset to clean state!");
+        return;
+      }
+      const payload = await res.json().catch(() => null);
+      if (payload?.version) {
+        setLocalStoreVersion(Number(payload.version));
+      }
+      if (payload?.updated_at) {
+        try {
+          localStorage.setItem("wcrm_store_updated_at_v5", String(payload.updated_at));
+        } catch {}
+      }
+      resetCRMStoreToClean(payload?.data);
+      setConfirmModal(null);
+      setResetPhrase("");
+      showToast("✓ Fresh Start complete! Old records & salary/bank details cleared across cloud & devices.");
+      setTimeout(() => window.location.reload(), 800);
+    } finally {
+      setIsResettingCloud(false);
     }
   };
 
@@ -392,32 +421,107 @@ export default function SettingsPage() {
   return (
     <div className="space-y-6">
       <ConfirmDialog
-        open={confirmModal !== null}
+        open={confirmModal === "SAVE" || confirmModal === "RESET_SANDBOX"}
         title={
           confirmModal === "SAVE"
             ? "Save Business Settings?"
-            : confirmModal === "RESET_SANDBOX"
-            ? "Reset Sandbox Data?"
-            : "Reset All Cloud & Local Data?"
+            : "Reset Sandbox Data?"
         }
         description={
           confirmModal === "SAVE"
             ? "Are you sure you want to apply and sync these shop profile, geofence, and shift policy changes across all staff devices?"
-            : confirmModal === "RESET_SANDBOX"
-            ? "Reset CRM database to fresh testing sandbox defaults? All test records will be cleaned."
-            : "Are you sure you want to reset all CRM test data (tasks, orders, advances, shifts) to clean empty state across cloud and local devices?"
+            : "Reset CRM database to fresh testing sandbox defaults? All test records will be cleaned."
         }
         confirmLabel={
           confirmModal === "SAVE"
             ? "Save & Sync"
-            : confirmModal === "RESET_SANDBOX"
-            ? "Reset Sandbox"
-            : "Reset All Data"
+            : "Reset Sandbox"
         }
         variant={confirmModal === "SAVE" ? "primary" : "danger"}
         onConfirm={handleConfirmedModalAction}
         onCancel={() => setConfirmModal(null)}
       />
+
+      {/* Fresh Start Reset Confirmation Modal */}
+      {confirmModal === "RESET_CLOUD" && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-red-200 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Fresh Start Reset (New Period)?</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Start clean from today across cloud and all staff phones.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmModal(null);
+                  setResetPhrase("");
+                }}
+                className="text-xs font-bold text-slate-500 hover:text-slate-800 px-2 py-1 rounded-lg cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="bg-red-50 border border-red-200 rounded-2xl p-3.5 text-xs space-y-1.5 text-red-950">
+              <div className="font-bold text-red-800">Will be PERMANENTLY DELETED:</div>
+              <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+                <li>All Orders, Tasks, Attendance, Corrections, Leaves &amp; Complaints</li>
+                <li>All Advances, Financial Ledger entries, Active Shifts &amp; Audit Logs</li>
+                <li>Every Employee&apos;s Base Salary (`₹0`), Bank A/C, IFSC &amp; UPI ID</li>
+              </ul>
+            </div>
+
+            <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3.5 text-xs space-y-1 text-emerald-950">
+              <div className="font-bold text-emerald-800">Will be PRESERVED:</div>
+              <div className="text-[11px]">
+                Employee login accounts &amp; passwords, Shop Settings &amp; Geofence, Custom Roles, and Web Push notification alerts.
+              </div>
+            </div>
+
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900 font-medium">
+              🛡️ Safety Guarantee: Current live database is automatically backed up inside PostgreSQL as <code className="font-mono">pre_reset_snapshot</code> before clearing.
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="reset-phrase-input" className="text-xs font-bold text-slate-700">
+                Type <span className="font-mono text-red-700">RESET</span> to confirm
+              </label>
+              <input
+                id="reset-phrase-input"
+                type="text"
+                placeholder="RESET"
+                value={resetPhrase}
+                onChange={(e) => setResetPhrase(e.target.value)}
+                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2 text-sm font-mono font-bold text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-red-500/30"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmModal(null);
+                  setResetPhrase("");
+                }}
+                className="px-4 py-2 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isResettingCloud || resetPhrase.trim().toUpperCase() !== "RESET"}
+                onClick={handleExecuteFreshStartReset}
+                className="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-40 text-white rounded-xl text-xs font-bold cursor-pointer"
+              >
+                {isResettingCloud ? "Resetting..." : "Confirm Fresh Start Reset"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Backup Restore Preview Confirmation Modal */}
       {restorePreview && (
@@ -1213,10 +1317,13 @@ export default function SettingsPage() {
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-2">
           <button
             type="button"
-            onClick={() => setConfirmModal("RESET_CLOUD")}
+            onClick={() => {
+              setResetPhrase("");
+              setConfirmModal("RESET_CLOUD");
+            }}
             className="px-4 py-2.5 bg-danger-bg hover:bg-red-100 text-danger border border-red-200 rounded-2xl text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 cursor-pointer"
           >
-            🗑️ Reset All Data to Clean Blank State
+            🗑️ Fresh Start Reset (Clear Old Data, Keep Staff &amp; Settings)
           </button>
 
           <button

@@ -412,10 +412,14 @@ const executePushStoreToCloud = async (
     lastPushError = { status: response.status, message: errDetail };
     isCloudOnline = response.status < 500;
 
-    if (response.status === 409 && errCode === "STALE_REDACTED_CACHE") {
+    if (response.status === 409 && (errCode === "STALE_REDACTED_CACHE" || errCode === "RESET_EPOCH_STALE")) {
       try {
         localStorage.removeItem(VERSION_KEY);
         localStorage.removeItem(UPDATED_AT_KEY);
+        if (errCode === "RESET_EPOCH_STALE") {
+          localStorage.removeItem(STORAGE_KEY);
+          localStorage.removeItem("wcrm_deleted_order_ids");
+        }
       } catch {}
       setPendingCloudPush(false);
       await pullStoreFromCloud(true, true);
@@ -634,7 +638,17 @@ export const pullStoreFromCloud = async (force: boolean = false, bypassThrottle:
         )
       ) {
         const prevRaw = localStorage.getItem(STORAGE_KEY);
-        const prevStore = prevRaw ? JSON.parse(prevRaw) : null;
+        const prevStoreRaw = prevRaw ? JSON.parse(prevRaw) : null;
+        const serverResetEpoch = Number(payload.data.resetEpoch || 0);
+        const localResetEpoch = Number(prevStoreRaw?.resetEpoch || 0);
+        const isFreshServerReset = serverResetEpoch > 0 && serverResetEpoch > localResetEpoch;
+        if (isFreshServerReset) {
+          try {
+            localStorage.removeItem("wcrm_deleted_order_ids");
+          } catch {}
+          setPendingCloudPush(false);
+        }
+        const prevStore = isFreshServerReset ? null : prevStoreRaw;
 
         // 1. Sanitize employees: strictly keep official 14 staff and purge any legacy dummy employees
         if (Array.isArray(payload.data.employees)) {

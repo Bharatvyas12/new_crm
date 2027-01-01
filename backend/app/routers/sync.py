@@ -820,6 +820,32 @@ async def load_store_from_postgres() -> bool:
             record = result.scalar_one_or_none()
             if record and isinstance(record.data, dict):
                 pg_data = record.data
+                pg_reset_epoch = int(pg_data.get("resetEpoch") or 0)
+                cache_reset_epoch = int(_store_cache.get("resetEpoch") or 0)
+                if pg_reset_epoch > cache_reset_epoch:
+                    # Postgres experienced a newer Fresh Start Reset than local disk/RAM cache: adopt Postgres cleanly
+                    adopted = json.loads(json.dumps(pg_data))
+                    adopted["orders"] = _sanitize_orders(adopted.get("orders") or [])
+                    _store_cache = adopted
+                    _store_version = max(_store_version, record.version or 1)
+                    _store_updated_at = record.updated_at or _store_updated_at
+                    merged_dead = _prune_dead_endpoints_map(pg_data.get("_deadPushEndpoints") or {})
+                    _pruned_push_endpoints.update(merged_dead.keys())
+                    _store_cache["_deadPushEndpoints"] = merged_dead
+                    subs = pg_data.get("_push_subscriptions")
+                    if isinstance(subs, dict):
+                        _push_subscriptions.clear()
+                        _push_subscriptions.update({
+                            k: v for k, v in subs.items()
+                            if k not in _pruned_push_endpoints
+                        })
+                        _store_cache["_push_subscriptions"] = _push_subscriptions
+                    _save_store_to_disk()
+                    print(f"[Sync-Postgres] Adopted post-reset store v{_store_version} (epoch {pg_reset_epoch}) from database.")
+                    return True
+                if cache_reset_epoch > pg_reset_epoch:
+                    # RAM already holds a newer resetEpoch not yet flushed: preserve RAM instead of resurrecting pre-reset DB items
+                    return True
                 merged_orders = _merge_item_lists(
                     _store_cache.get("orders", []),
                     pg_data.get("orders", []),
@@ -925,8 +951,8 @@ async def load_store_from_postgres() -> bool:
     return False
 
 
-async def save_store_to_postgres() -> bool:
-    """Saves sync store to persistent PostgreSQL table with non-destructive union merge."""
+async def save_store_to_postgres(force_replace: bool = False) -> bool:
+    """Saves sync store to persistent PostgreSQL table with non-destructive union merge (or clean replace after reset)."""
     global _store_cache, _store_version, _store_updated_at
     try:
         from app.database import AsyncSessionLocal, CloudSyncStore
@@ -945,6 +971,37 @@ async def save_store_to_postgres() -> bool:
                 session.add(record)
             else:
                 existing_data = record.data if isinstance(record.data, dict) else {}
+                cache_reset_epoch = int(_store_cache.get("resetEpoch") or 0)
+                existing_reset_epoch = int(existing_data.get("resetEpoch") or 0)
+                if force_replace or cache_reset_epoch > existing_reset_epoch:
+                    merged_dead = _prune_dead_endpoints_map({
+                        **{
+                            k: v
+                            for k, v in (existing_data.get("_deadPushEndpoints") or {}).items()
+                            if k not in _push_subscriptions
+                        },
+                        **(_store_cache.get("_deadPushEndpoints") or {}),
+                    })
+                    _pruned_push_endpoints.update(merged_dead.keys())
+                    _store_cache["_deadPushEndpoints"] = merged_dead
+                    merged_subs = {
+                        k: v
+                        for k, v in {
+                            **(existing_data.get("_push_subscriptions") or {}),
+                            **(_store_cache.get("_push_subscriptions") or {}),
+                            **_push_subscriptions,
+                        }.items()
+                        if k not in _pruned_push_endpoints
+                    }
+                    replaced_payload = json.loads(json.dumps(_store_cache))
+                    replaced_payload["_push_subscriptions"] = merged_subs
+                    replaced_payload["_deadPushEndpoints"] = merged_dead
+                    record.version = max(record.version or 1, _store_version)
+                    record.updated_at = _store_updated_at
+                    record.data = replaced_payload
+                    await session.commit()
+                    print(f"[Sync-Postgres] Replaced store v{_store_version} in PostgreSQL database (resetEpoch={cache_reset_epoch}).")
+                    return True
                 merged_orders = _merge_item_lists(
                     existing_data.get("orders", []),
                     _store_cache.get("orders", []),
@@ -2204,6 +2261,17 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
 
     async with _store_lock:
         await load_store_from_postgres()
+        server_reset_epoch = int(_store_cache.get("resetEpoch") or 0)
+        incoming_reset_epoch = int(incoming.get("resetEpoch") or 0)
+        if server_reset_epoch > 0 and incoming_reset_epoch < server_reset_epoch:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "RESET_EPOCH_STALE",
+                    "message": "System was reset for a fresh start. Syncing clean store...",
+                    "resetEpoch": server_reset_epoch,
+                },
+            )
         incoming_redacted_actor = incoming.get("_redactedForActor")
         if incoming_redacted_actor and actor.get("role") == "ADMIN":
             raise HTTPException(
@@ -2336,6 +2404,7 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
             "roles": incoming.get("roles", _store_cache.get("roles", baseline["roles"])),
             "auditLogs": _merge_audit_logs(_store_cache.get("auditLogs", []), incoming.get("auditLogs", [])),
             "deletedOrderIds": all_deleted_orders,
+            "resetEpoch": int(_store_cache.get("resetEpoch") or 0),
             "_push_subscriptions": _push_subscriptions,
             "_deadPushEndpoints": _prune_dead_endpoints_map(_store_cache.get("_deadPushEndpoints") or {}),
             "_schedulerState": dict(_store_cache.get("_schedulerState") or {}),
@@ -2664,21 +2733,133 @@ async def update_cloud_store(payload: SyncPushPayload, request: Request, backgro
     }
 
 
+class SyncResetPayload(BaseModel):
+    mode: Optional[str] = "FRESH_START"
+    confirmPhrase: Optional[str] = None
+
+
 @router.post("/reset")
-async def reset_cloud_store(request: Request):
-    """Resets the cloud store to clean baseline state (Admin only)."""
+async def reset_cloud_store(request: Request, payload: Optional[SyncResetPayload] = Body(default=None)):
+    """Resets operational data for a fresh start while keeping employees (clearing salary/bank), settings, roles & push alerts (Admin only)."""
     global _store_cache, _store_version, _store_updated_at
     actor = await require_sync_admin(await get_sync_actor(request))
+    mode = str((payload.mode if payload and payload.mode else "FRESH_START")).strip().upper()
+    if payload and payload.confirmPhrase is not None and payload.confirmPhrase.strip().upper() != "RESET":
+        raise HTTPException(status_code=400, detail="Confirmation phrase 'RESET' is required")
+
     async with _store_lock:
-        _store_cache = _get_initial_clean_store()
+        await _ensure_store_loaded()
+        pre_reset_copy = json.loads(json.dumps(_store_cache or {}))
+        prev_epoch = int(pre_reset_copy.get("resetEpoch") or 0)
+        new_epoch = max(int(time.time() * 1000), prev_epoch + 1)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        now_ist = datetime.now(IST_TZ)
+
+        baseline = _get_initial_clean_store()
+        preserved_subs = dict(_push_subscriptions)
+        preserved_dead = _prune_dead_endpoints_map(pre_reset_copy.get("_deadPushEndpoints") or {})
+
+        if mode == "SANDBOX":
+            next_store = baseline
+            next_store["resetEpoch"] = new_epoch
+            next_store["_push_subscriptions"] = preserved_subs
+            next_store["_deadPushEndpoints"] = preserved_dead
+        else:
+            # FRESH_START: Keep employee logins/profiles (remove salary & bank/UPI), settings, roles, activeSessions & push alerts
+            cleaned_employees = []
+            for emp in (pre_reset_copy.get("employees") or baseline.get("employees") or []):
+                if not isinstance(emp, dict):
+                    continue
+                emp_copy = dict(emp)
+                emp_copy["baseSalary"] = 0
+                emp_copy["bankAccount"] = ""
+                emp_copy["bankIfsc"] = ""
+                emp_copy["upiId"] = ""
+                cleaned_employees.append(emp_copy)
+
+            if not cleaned_employees:
+                for emp in (baseline.get("employees") or []):
+                    emp_copy = dict(emp)
+                    emp_copy["baseSalary"] = 0
+                    emp_copy["bankAccount"] = ""
+                    emp_copy["bankIfsc"] = ""
+                    emp_copy["upiId"] = ""
+                    cleaned_employees.append(emp_copy)
+
+            next_store = {
+                "settings": dict(pre_reset_copy.get("settings") or baseline["settings"]),
+                "employees": cleaned_employees,
+                "advances": [],
+                "ledger": [],
+                "orders": [],
+                "tasks": [],
+                "attendance": [],
+                "activeShifts": {},
+                "activeSessions": dict(pre_reset_copy.get("activeSessions") or {}),
+                "locationRequests": {},
+                "locationResponses": {},
+                "corrections": [],
+                "leaves": [],
+                "complaints": [],
+                "roles": list(pre_reset_copy.get("roles") or baseline["roles"]),
+                "auditLogs": [
+                    {
+                        "id": f"aud-reset-{new_epoch}",
+                        "actor": actor.get("code") or "ADMIN",
+                        "category": "SYSTEM",
+                        "action": "FRESH_START_RESET",
+                        "entity": "CRM Store",
+                        "entityType": "SYSTEM_RESET",
+                        "entityId": "default",
+                        "details": f"Fresh start reset executed by {actor.get('code') or 'ADMIN'}: cleared all operational records, advances, ledger, and staff salary/bank details.",
+                        "timestamp": now_ist.strftime("%b %d, %Y %I:%M %p"),
+                        "createdAt": now_iso,
+                    }
+                ],
+                "deletedOrderIds": [],
+                "resetEpoch": new_epoch,
+                "_push_subscriptions": preserved_subs,
+                "_deadPushEndpoints": preserved_dead,
+                "_schedulerState": {},
+            }
+
+        _ram_reminder_cooldowns["lastOrderReminderAt"] = 0.0
+        _ram_reminder_cooldowns["lastTaskReminderAt"] = {}
+        _store_cache = next_store
         _store_version += 1
-        _store_updated_at = datetime.now(timezone.utc).isoformat()
+        _store_updated_at = now_iso
         _save_store_to_disk()
-        await save_store_to_postgres()
+
+        # Persist pre_reset_snapshot in Postgres alongside overwriting default cleanly
+        try:
+            from app.database import AsyncSessionLocal, CloudSyncStore
+            from sqlalchemy import select
+
+            async with AsyncSessionLocal() as session:
+                snap_res = await session.execute(select(CloudSyncStore).where(CloudSyncStore.id == "pre_reset_snapshot"))
+                snap_row = snap_res.scalar_one_or_none()
+                if not snap_row:
+                    snap_row = CloudSyncStore(
+                        id="pre_reset_snapshot",
+                        version=max(1, _store_version - 1),
+                        updated_at=now_iso,
+                        data=pre_reset_copy,
+                    )
+                    session.add(snap_row)
+                else:
+                    snap_row.version = max(1, _store_version - 1)
+                    snap_row.updated_at = now_iso
+                    snap_row.data = pre_reset_copy
+                await session.commit()
+        except Exception as exc:
+            print(f"[Sync-Postgres] Pre-reset snapshot note: {exc}")
+
+        await save_store_to_postgres(force_replace=True)
         return {
             "status": "ok",
             "version": _store_version,
             "updated_at": _store_updated_at,
+            "resetEpoch": new_epoch,
             "data": _redact_store_for_actor(_store_cache, actor),
         }
 

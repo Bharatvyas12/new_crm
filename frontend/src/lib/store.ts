@@ -1,5 +1,4 @@
 "use client";
-import restoredOrdersData from "./restoredOrders.json";
 
 
 // SINGLE DEVICE SESSION LOCK ENGINE
@@ -535,6 +534,7 @@ export interface CRMStoreData {
   auditLogs?: AuditLogEntry[];
   deletedOrderIds?: string[];
   deletedTaskIds?: string[];
+  resetEpoch?: number;
   _redactedForActor?: string;
 }
 
@@ -849,24 +849,9 @@ export const cleanBaselineStore: CRMStoreData = {
   ],
   advances: [],
   ledger: [],
-  orders: (restoredOrdersData || []) as OrderItem[],
+  orders: [],
   tasks: [],
-  attendance: [
-    {
-      id: "att-E001-2026-11-13",
-      employeeCode: "E001",
-      employeeName: "Bharat vyas",
-      department: "Operations",
-      date: "Nov 13, 2026",
-      checkIn: "13:35",
-      checkOut: "19:00",
-      workedHours: 5.4,
-      overtimeHours: 0,
-      classification: "HALF_DAY",
-      status: "Present",
-      distanceM: 10,
-    }
-  ],
+  attendance: [],
   corrections: [],
   leaves: [],
   complaints: [],
@@ -964,24 +949,9 @@ export const getCRMStore = (): CRMStoreData => {
       parsed.deletedOrderIds.forEach((id: string) => deletedSet.add(id));
     }
     const rawOrders = parsed.orders || [];
-    const filteredOrders = rawOrders.filter(
+    const effectiveOrders = rawOrders.filter(
       (o: any) => o && o.id && !deletedSet.has(o.id) && !o.isDeleted
     );
-
-        // Merge baseline 138 orders with local orders so historical data is NEVER lost on any device!
-    const baselineOrders = (cleanBaselineStore.orders || []) as OrderItem[];
-    const orderMap = new Map<string, OrderItem>();
-    baselineOrders.forEach((o: OrderItem) => {
-      if (o && o.id && !deletedSet.has(o.id) && !o.isDeleted) {
-        orderMap.set(o.id, o);
-      }
-    });
-    filteredOrders.forEach((o: any) => {
-      if (o && o.id && !deletedSet.has(o.id) && !o.isDeleted) {
-        orderMap.set(o.id, { ...orderMap.get(o.id), ...o });
-      }
-    });
-    const effectiveOrders = Array.from(orderMap.values());
 
     const rawEmployees = (Array.isArray(parsed.employees) && parsed.employees.length > 0)
       ? parsed.employees
@@ -999,14 +969,9 @@ export const getCRMStore = (): CRMStoreData => {
       locationRequests: parsed.locationRequests || {},
       locationResponses: parsed.locationResponses || {},
       orders: effectiveOrders,
-      tasks: (parsed.tasks && parsed.tasks.length > 0) ? parsed.tasks : (cleanBaselineStore.tasks || []),
+      tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
       attendance: (() => {
-        const baselineAtt = (cleanBaselineStore.attendance || []) as AttendanceRecord[];
         const attMap = new Map<string, AttendanceRecord>();
-        baselineAtt.forEach((a) => {
-          const key = `${(a.employeeCode || "").trim().toLowerCase()}_${(a.date || "").trim()}`;
-          attMap.set(key, a);
-        });
         (parsed.attendance || []).forEach((a: any) => {
           if (a && (a.employeeCode || a.employeeName) && a.date) {
             const key = `${(a.employeeCode || a.employeeName || "").trim().toLowerCase()}_${(a.date || "").trim()}`;
@@ -1068,12 +1033,6 @@ export const getCRMStore = (): CRMStoreData => {
       auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
       deletedOrderIds: Array.from(deletedSet),
     };
-
-    if (filteredOrders.length === 0 && (cleanBaselineStore.orders || []).length > 0) {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(result));
-      } catch {}
-    }
 
     _cachedStoreRaw = localStorage.getItem(STORAGE_KEY);
     _cachedDeletedRaw = deletedRaw;
@@ -1142,10 +1101,16 @@ export const saveCRMStore = (
   }
 };
 
-export const resetCRMStoreToClean = () => {
+export const resetCRMStoreToClean = (serverCleanData?: CRMStoreData) => {
   if (typeof window === "undefined") return cleanBaselineStore;
-  saveCRMStore(cleanBaselineStore);
-  return cleanBaselineStore;
+  try {
+    localStorage.removeItem(DELETED_ORDERS_KEY);
+    localStorage.removeItem("wcrm_pending_cloud_push");
+  } catch {}
+  invalidateCRMStoreCache();
+  const nextData = serverCleanData || cleanBaselineStore;
+  saveCRMStore(nextData, { skipCloudPush: Boolean(serverCleanData) });
+  return nextData;
 };
 
 // Cross-tab & Cross-Device Reactive Store Subscription Listener
