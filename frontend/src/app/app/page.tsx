@@ -1239,7 +1239,11 @@ export default function EmployeeHomePage() {
                     {lang === "hi" ? "छुट्टी कोटा" : "Leave Quota"}
                   </span>
                   <div className="font-bold text-emerald-700 mt-0.5">
-                    {currentEmployeeProfile ? `${currentEmployeeProfile.casualLeaves ?? 12} CL / ${currentEmployeeProfile.sickLeaves ?? 8} SL` : "12 CL / 8 SL"}
+                    {(() => {
+                      const cl = Number(currentEmployeeProfile?.casualLeaves) || 0;
+                      const sl = Number(currentEmployeeProfile?.sickLeaves) || 0;
+                      return cl > 0 || sl > 0 ? `${cl} CL / ${sl} SL` : "—";
+                    })()}
                   </div>
                 </div>
                 <div>

@@ -1,7 +1,7 @@
 "use client";
 
 // Unified High-Speed Cross-Device Real-Time Cloud Synchronization Engine
-import { CRMStoreData, STORAGE_KEY, OFFICIAL_STAFF_CODES, isShiftForToday } from "./store";
+import { CRMStoreData, STORAGE_KEY, OFFICIAL_STAFF_CODES, isShiftForToday, invalidateCRMStoreCache } from "./store";
 import { sendSystemPhoneNotification, playNotificationTune } from "./phoneNotifications";
 
 const VERSION_KEY = "wcrm_store_version_v5";
@@ -163,6 +163,18 @@ export const getApiBaseUrl = (): string => {
 };
 
 export const getCloudOnlineStatus = () => isCloudOnline;
+
+const getLocalResetEpoch = (): number => {
+  if (typeof window === "undefined") return 0;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw);
+    return Number(parsed?.resetEpoch || 0);
+  } catch {
+    return 0;
+  }
+};
 
 export const getLocalStoreVersion = (): number => {
   if (typeof window === "undefined") return 0;
@@ -397,6 +409,7 @@ const executePushStoreToCloud = async (
         result.data.deletedOrderIds = mergedDeleted;
 
         localStorage.setItem(STORAGE_KEY, JSON.stringify(result.data));
+        invalidateCRMStoreCache();
         window.dispatchEvent(new Event("wcrm_store_updated"));
       }
       return true;
@@ -563,21 +576,36 @@ export const pullStoreFromCloud = async (force: boolean = false, bypassThrottle:
           if (verRes.ok) {
             isCloudOnline = true;
             const verData = await verRes.json();
-            if (hasPendingCloudPush() && !activePushPromise) {
+            // If server resetEpoch advanced, wipe stale local store immediately & force full download
+            const serverResetEpoch = Number(verData.resetEpoch || 0);
+            const localResetEpoch = getLocalResetEpoch();
+            const resetEpochAdvanced = serverResetEpoch > 0 && serverResetEpoch > localResetEpoch;
+            if (resetEpochAdvanced) {
               try {
-                const rawLocal = localStorage.getItem(STORAGE_KEY);
-                if (rawLocal) {
-                  void pushStoreToCloud(JSON.parse(rawLocal) as CRMStoreData);
-                }
+                localStorage.removeItem(STORAGE_KEY);
+                localStorage.removeItem("wcrm_deleted_order_ids");
+                localStorage.removeItem(VERSION_KEY);
+                localStorage.removeItem(UPDATED_AT_KEY);
               } catch {}
-            } else if (!hasPendingCloudPush() && !lastPushSucceeded) {
-              lastPushSucceeded = true;
-              window.dispatchEvent(new Event("wcrm_sync_health"));
-            }
-            // If server version AND updated_at matches local, skip downloading full store
-            if (verData.version === localVersion && verData.updated_at === localUpdatedAt) {
-              isSyncing = false;
-              return null;
+              setPendingCloudPush(false);
+              invalidateCRMStoreCache();
+            } else {
+              if (hasPendingCloudPush() && !activePushPromise) {
+                try {
+                  const rawLocal = localStorage.getItem(STORAGE_KEY);
+                  if (rawLocal) {
+                    void pushStoreToCloud(JSON.parse(rawLocal) as CRMStoreData);
+                  }
+                } catch {}
+              } else if (!hasPendingCloudPush() && !lastPushSucceeded) {
+                lastPushSucceeded = true;
+                window.dispatchEvent(new Event("wcrm_sync_health"));
+              }
+              // If server version AND updated_at matches local, skip downloading full store
+              if (verData.version === localVersion && verData.updated_at === localUpdatedAt) {
+                isSyncing = false;
+                return null;
+              }
             }
           }
         } catch {
@@ -647,6 +675,7 @@ export const pullStoreFromCloud = async (force: boolean = false, bypassThrottle:
             localStorage.removeItem("wcrm_deleted_order_ids");
           } catch {}
           setPendingCloudPush(false);
+          invalidateCRMStoreCache();
         }
         const prevStore = isFreshServerReset ? null : prevStoreRaw;
 
@@ -889,6 +918,7 @@ export const pullStoreFromCloud = async (force: boolean = false, bypassThrottle:
           if (curAuthCode) localStorage.setItem(ACTOR_CODE_KEY, curAuthCode);
         } catch {}
         localStorage.setItem(STORAGE_KEY, JSON.stringify(payload.data));
+        invalidateCRMStoreCache();
 
         // Detect updates across Orders, Tasks, Shifts, Leaves, Advances, Corrections & Complaints
         if (prevStore) {

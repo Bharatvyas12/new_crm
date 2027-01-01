@@ -17,6 +17,7 @@ describe("Fresh Start Reset (Jan 1 Clean Slate)", () => {
     expect(clean.advances).toEqual([]);
     expect(clean.ledger).toEqual([]);
     expect(clean.employees.length).toBeGreaterThan(0);
+    expect(clean.employees.every((e) => (e.casualLeaves ?? 0) === 0 && (e.sickLeaves ?? 0) === 0)).toBe(true);
   });
 
   it("pullStoreFromCloud discards pre-reset cached orders/tasks/attendance/ledger when server resetEpoch advances", async () => {
@@ -172,5 +173,63 @@ describe("Fresh Start Reset (Jan 1 Clean Slate)", () => {
     expect(getCRMStore().orders).toEqual([]);
     expect(getCRMStore().resetEpoch).toBe(1798780000999);
     expect(hasPendingCloudPush()).toBe(false);
+  });
+
+  it("pullStoreFromCloud(false) detects resetEpoch change from /sync/version even when version & updated_at match", async () => {
+    localStorage.setItem("wcrm_store_version_v5", "500");
+    localStorage.setItem("wcrm_store_updated_at_v5", "2027-01-01T04:00:00Z");
+    const oldStore = {
+      ...getCRMStore(),
+      resetEpoch: 0,
+      orders: [
+        {
+          id: "ord-cached",
+          orderCode: "ORD-CACHED",
+          customerName: "Cached",
+          phone: "9999999999",
+          address: "Road",
+          itemsCount: 1,
+          status: "Broadcasted" as const,
+          created: "Dec 31, 2026",
+        },
+      ],
+    };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(oldStore));
+
+    const cleanServer = {
+      ...getCRMStore(),
+      resetEpoch: 1798781111111,
+      orders: [],
+      tasks: [],
+      attendance: [],
+    };
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          version: 500,
+          updated_at: "2027-01-01T04:00:00Z",
+          resetEpoch: 1798781111111,
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          version: 500,
+          updated_at: "2027-01-01T04:00:00Z",
+          data: cleanServer,
+        }),
+      });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const res = await pullStoreFromCloud(false);
+    expect(res).not.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(getCRMStore().orders).toEqual([]);
+    expect(getCRMStore().resetEpoch).toBe(1798781111111);
   });
 });

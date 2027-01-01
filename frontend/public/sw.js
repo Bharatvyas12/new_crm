@@ -1,8 +1,6 @@
 // MAZOR Service Worker for PWA Offline, Quick Launch & System Push Notifications
-const CACHE_NAME = "wcrm-pwa-v8";
+const CACHE_NAME = "wcrm-pwa-v9";
 const STATIC_ASSETS = [
-  "/",
-  "/app",
   "/manifest.json?v=mazor2",
   "/icon-192.png?v=mazor2",
   "/icon-512.png?v=mazor2",

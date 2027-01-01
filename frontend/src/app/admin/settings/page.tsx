@@ -265,9 +265,15 @@ export default function SettingsPage() {
         } catch {}
       }
       resetCRMStoreToClean(payload?.data);
+      if (typeof window !== "undefined" && "caches" in window) {
+        try {
+          const cacheKeys = await caches.keys();
+          await Promise.all(cacheKeys.map((k) => caches.delete(k)));
+        } catch {}
+      }
       setConfirmModal(null);
       setResetPhrase("");
-      showToast("✓ Fresh Start complete! Old records & salary/bank details cleared across cloud & devices.");
+      showToast("✓ Fresh Start complete! Old records, salary/bank & leave defaults cleared across cloud & devices.");
       setTimeout(() => window.location.reload(), 800);
     } finally {
       setIsResettingCloud(false);

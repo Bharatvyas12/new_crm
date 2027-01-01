@@ -303,8 +303,8 @@ export default function EmployeesPage() {
       bankAccount: newEmployee.bankAccount.trim(),
       bankIfsc: newEmployee.bankIfsc.trim(),
       upiId: newEmployee.upiId.trim(),
-      casualLeaves: 12,
-      sickLeaves: 8,
+      casualLeaves: 0,
+      sickLeaves: 0,
     };
 
     const store = getCRMStore();
@@ -364,8 +364,8 @@ export default function EmployeesPage() {
       bankAccount: "112233445566",
       bankIfsc: "SBIN0004321",
       upiId: "bharat@oksbi",
-      casualLeaves: 12,
-      sickLeaves: 8,
+      casualLeaves: 0,
+      sickLeaves: 0,
     };
     const store = getCRMStore();
     const updatedEmployees = [item, ...(store.employees || []).filter((e) => e.code !== "E001")];

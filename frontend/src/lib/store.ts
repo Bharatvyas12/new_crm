@@ -596,8 +596,8 @@ export const cleanBaselineStore: CRMStoreData = {
           "bankAccount": "987654321098",
           "bankIfsc": "HDFC0001234",
           "upiId": "admin@okhdfc",
-          "casualLeaves": 12,
-          "sickLeaves": 8
+          "casualLeaves": 0,
+          "sickLeaves": 0
       },
       {
           "id": "2",
@@ -615,8 +615,8 @@ export const cleanBaselineStore: CRMStoreData = {
           "bankAccount": "112233445566",
           "bankIfsc": "SBIN0004321",
           "upiId": "bharat@oksbi",
-          "casualLeaves": 12,
-          "sickLeaves": 8
+          "casualLeaves": 0,
+          "sickLeaves": 0
       },
       {
           "id": "1791725684341",
@@ -634,8 +634,8 @@ export const cleanBaselineStore: CRMStoreData = {
           "bankAccount": "",
           "bankIfsc": "",
           "upiId": "",
-          "casualLeaves": 12,
-          "sickLeaves": 8
+          "casualLeaves": 0,
+          "sickLeaves": 0
       },
       {
           "id": "1791724305953",
@@ -653,8 +653,8 @@ export const cleanBaselineStore: CRMStoreData = {
           "bankAccount": "",
           "bankIfsc": "",
           "upiId": "",
-          "casualLeaves": 12,
-          "sickLeaves": 8
+          "casualLeaves": 0,
+          "sickLeaves": 0
       },
       {
           "id": "1791724537706",
@@ -672,8 +672,8 @@ export const cleanBaselineStore: CRMStoreData = {
           "bankAccount": "",
           "bankIfsc": "",
           "upiId": "",
-          "casualLeaves": 12,
-          "sickLeaves": 8
+          "casualLeaves": 0,
+          "sickLeaves": 0
       },
       {
           "id": "1791725001655",
@@ -691,8 +691,8 @@ export const cleanBaselineStore: CRMStoreData = {
           "bankAccount": "",
           "bankIfsc": "",
           "upiId": "",
-          "casualLeaves": 12,
-          "sickLeaves": 8
+          "casualLeaves": 0,
+          "sickLeaves": 0
       },
       {
           "id": "1791725535511",
@@ -710,8 +710,8 @@ export const cleanBaselineStore: CRMStoreData = {
           "bankAccount": "",
           "bankIfsc": "",
           "upiId": "",
-          "casualLeaves": 12,
-          "sickLeaves": 8
+          "casualLeaves": 0,
+          "sickLeaves": 0
       },
       {
           "id": "1791797390214",
@@ -729,8 +729,8 @@ export const cleanBaselineStore: CRMStoreData = {
           "bankAccount": "",
           "bankIfsc": "",
           "upiId": "",
-          "casualLeaves": 12,
-          "sickLeaves": 8
+          "casualLeaves": 0,
+          "sickLeaves": 0
       },
       {
           "id": "1792064000053",
@@ -748,8 +748,8 @@ export const cleanBaselineStore: CRMStoreData = {
           "bankAccount": "",
           "bankIfsc": "",
           "upiId": "",
-          "casualLeaves": 12,
-          "sickLeaves": 8
+          "casualLeaves": 0,
+          "sickLeaves": 0
       },
       {
           "id": "1792064404787",
@@ -767,8 +767,8 @@ export const cleanBaselineStore: CRMStoreData = {
           "bankAccount": "",
           "bankIfsc": "",
           "upiId": "",
-          "casualLeaves": 12,
-          "sickLeaves": 8
+          "casualLeaves": 0,
+          "sickLeaves": 0
       },
       {
           "id": "1792064480091",
@@ -786,8 +786,8 @@ export const cleanBaselineStore: CRMStoreData = {
           "bankAccount": "",
           "bankIfsc": "",
           "upiId": "",
-          "casualLeaves": 12,
-          "sickLeaves": 8
+          "casualLeaves": 0,
+          "sickLeaves": 0
       },
       {
           "id": "1792067186918",
@@ -805,8 +805,8 @@ export const cleanBaselineStore: CRMStoreData = {
           "bankAccount": "",
           "bankIfsc": "",
           "upiId": "",
-          "casualLeaves": 12,
-          "sickLeaves": 8
+          "casualLeaves": 0,
+          "sickLeaves": 0
       },
       {
           "id": "1792137600076",
@@ -824,8 +824,8 @@ export const cleanBaselineStore: CRMStoreData = {
           "bankAccount": "",
           "bankIfsc": "",
           "upiId": "",
-          "casualLeaves": 12,
-          "sickLeaves": 8
+          "casualLeaves": 0,
+          "sickLeaves": 0
       },
       {
           "id": "1792210088389",
@@ -843,8 +843,8 @@ export const cleanBaselineStore: CRMStoreData = {
           "bankAccount": "",
           "bankIfsc": "",
           "upiId": "",
-          "casualLeaves": 12,
-          "sickLeaves": 8
+          "casualLeaves": 0,
+          "sickLeaves": 0
       }
   ],
   advances: [],
@@ -1106,6 +1106,7 @@ export const resetCRMStoreToClean = (serverCleanData?: CRMStoreData) => {
   try {
     localStorage.removeItem(DELETED_ORDERS_KEY);
     localStorage.removeItem("wcrm_pending_cloud_push");
+    localStorage.removeItem("wcrm_crm_store_v5");
   } catch {}
   invalidateCRMStoreCache();
   const nextData = serverCleanData || cleanBaselineStore;
@@ -1270,7 +1271,7 @@ export const applyLeaveInStore = (data: {
 }) => {
   const store = getCRMStore();
   const emp = store.employees.find((e) => e.code === data.employeeCode);
-  const total = emp ? emp.casualLeaves + emp.sickLeaves : 12;
+  const total = emp ? (Number(emp.casualLeaves) || 0) + (Number(emp.sickLeaves) || 0) : 0;
 
   const newLeave: LeaveRequest = {
     id: `lv-${Date.now()}`,

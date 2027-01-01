@@ -113,8 +113,8 @@ def _get_initial_clean_store() -> Dict[str, Any]:
                         "bankAccount": "987654321098",
                         "bankIfsc": "HDFC0001234",
                         "upiId": "admin@okhdfc",
-                        "casualLeaves": 12,
-                        "sickLeaves": 8
+                        "casualLeaves": 0,
+                        "sickLeaves": 0
             },
             {
                         "id": "2",
@@ -132,8 +132,8 @@ def _get_initial_clean_store() -> Dict[str, Any]:
                         "bankAccount": "112233445566",
                         "bankIfsc": "SBIN0004321",
                         "upiId": "bharat@oksbi",
-                        "casualLeaves": 12,
-                        "sickLeaves": 8
+                        "casualLeaves": 0,
+                        "sickLeaves": 0
             },
             {
                         "id": "1791725684341",
@@ -151,8 +151,8 @@ def _get_initial_clean_store() -> Dict[str, Any]:
                         "bankAccount": "",
                         "bankIfsc": "",
                         "upiId": "",
-                        "casualLeaves": 12,
-                        "sickLeaves": 8
+                        "casualLeaves": 0,
+                        "sickLeaves": 0
             },
             {
                         "id": "1791724305953",
@@ -170,8 +170,8 @@ def _get_initial_clean_store() -> Dict[str, Any]:
                         "bankAccount": "",
                         "bankIfsc": "",
                         "upiId": "",
-                        "casualLeaves": 12,
-                        "sickLeaves": 8
+                        "casualLeaves": 0,
+                        "sickLeaves": 0
             },
             {
                         "id": "1791724537706",
@@ -189,8 +189,8 @@ def _get_initial_clean_store() -> Dict[str, Any]:
                         "bankAccount": "",
                         "bankIfsc": "",
                         "upiId": "",
-                        "casualLeaves": 12,
-                        "sickLeaves": 8
+                        "casualLeaves": 0,
+                        "sickLeaves": 0
             },
             {
                         "id": "1791725001655",
@@ -208,8 +208,8 @@ def _get_initial_clean_store() -> Dict[str, Any]:
                         "bankAccount": "",
                         "bankIfsc": "",
                         "upiId": "",
-                        "casualLeaves": 12,
-                        "sickLeaves": 8
+                        "casualLeaves": 0,
+                        "sickLeaves": 0
             },
             {
                         "id": "1791725535511",
@@ -227,8 +227,8 @@ def _get_initial_clean_store() -> Dict[str, Any]:
                         "bankAccount": "",
                         "bankIfsc": "",
                         "upiId": "",
-                        "casualLeaves": 12,
-                        "sickLeaves": 8
+                        "casualLeaves": 0,
+                        "sickLeaves": 0
             },
             {
                         "id": "1791797390214",
@@ -246,8 +246,8 @@ def _get_initial_clean_store() -> Dict[str, Any]:
                         "bankAccount": "",
                         "bankIfsc": "",
                         "upiId": "",
-                        "casualLeaves": 12,
-                        "sickLeaves": 8
+                        "casualLeaves": 0,
+                        "sickLeaves": 0
             },
             {
                         "id": "1792064000053",
@@ -265,8 +265,8 @@ def _get_initial_clean_store() -> Dict[str, Any]:
                         "bankAccount": "",
                         "bankIfsc": "",
                         "upiId": "",
-                        "casualLeaves": 12,
-                        "sickLeaves": 8
+                        "casualLeaves": 0,
+                        "sickLeaves": 0
             },
             {
                         "id": "1792064404787",
@@ -284,8 +284,8 @@ def _get_initial_clean_store() -> Dict[str, Any]:
                         "bankAccount": "",
                         "bankIfsc": "",
                         "upiId": "",
-                        "casualLeaves": 12,
-                        "sickLeaves": 8
+                        "casualLeaves": 0,
+                        "sickLeaves": 0
             },
             {
                         "id": "1792064480091",
@@ -303,8 +303,8 @@ def _get_initial_clean_store() -> Dict[str, Any]:
                         "bankAccount": "",
                         "bankIfsc": "",
                         "upiId": "",
-                        "casualLeaves": 12,
-                        "sickLeaves": 8
+                        "casualLeaves": 0,
+                        "sickLeaves": 0
             },
             {
                         "id": "1792067186918",
@@ -322,8 +322,8 @@ def _get_initial_clean_store() -> Dict[str, Any]:
                         "bankAccount": "",
                         "bankIfsc": "",
                         "upiId": "",
-                        "casualLeaves": 12,
-                        "sickLeaves": 8
+                        "casualLeaves": 0,
+                        "sickLeaves": 0
             },
             {
                         "id": "1792137600076",
@@ -341,8 +341,8 @@ def _get_initial_clean_store() -> Dict[str, Any]:
                         "bankAccount": "",
                         "bankIfsc": "",
                         "upiId": "",
-                        "casualLeaves": 12,
-                        "sickLeaves": 8
+                        "casualLeaves": 0,
+                        "sickLeaves": 0
             },
             {
                         "id": "1792210088389",
@@ -360,8 +360,8 @@ def _get_initial_clean_store() -> Dict[str, Any]:
                         "bankAccount": "",
                         "bankIfsc": "",
                         "upiId": "",
-                        "casualLeaves": 12,
-                        "sickLeaves": 8
+                        "casualLeaves": 0,
+                        "sickLeaves": 0
             }
 ],
         "advances": [],
@@ -2241,9 +2241,13 @@ async def get_cloud_store(request: Request):
 async def get_cloud_store_version(request: Request):
     """Ultra-fast ping to check if client is up to date."""
     await get_sync_actor(request)
+    if not _store_cache or not _store_cache.get("employees"):
+        async with _store_lock:
+            await _ensure_store_loaded()
     return {
         "version": _store_version,
         "updated_at": _store_updated_at,
+        "resetEpoch": int(_store_cache.get("resetEpoch") or 0),
     }
 
 
@@ -2775,6 +2779,8 @@ async def reset_cloud_store(request: Request, payload: Optional[SyncResetPayload
                 emp_copy["bankAccount"] = ""
                 emp_copy["bankIfsc"] = ""
                 emp_copy["upiId"] = ""
+                emp_copy["casualLeaves"] = 0
+                emp_copy["sickLeaves"] = 0
                 cleaned_employees.append(emp_copy)
 
             if not cleaned_employees:
@@ -2784,6 +2790,8 @@ async def reset_cloud_store(request: Request, payload: Optional[SyncResetPayload
                     emp_copy["bankAccount"] = ""
                     emp_copy["bankIfsc"] = ""
                     emp_copy["upiId"] = ""
+                    emp_copy["casualLeaves"] = 0
+                    emp_copy["sickLeaves"] = 0
                     cleaned_employees.append(emp_copy)
 
             next_store = {
@@ -2830,10 +2838,10 @@ async def reset_cloud_store(request: Request, payload: Optional[SyncResetPayload
         _store_updated_at = now_iso
         _save_store_to_disk()
 
-        # Persist pre_reset_snapshot in Postgres alongside overwriting default cleanly
+        # Persist pre_reset_snapshot in Postgres alongside clearing SQL audit logs
         try:
-            from app.database import AsyncSessionLocal, CloudSyncStore
-            from sqlalchemy import select
+            from app.database import AsyncSessionLocal, CloudSyncStore, AuditLog
+            from sqlalchemy import select, delete
 
             async with AsyncSessionLocal() as session:
                 snap_res = await session.execute(select(CloudSyncStore).where(CloudSyncStore.id == "pre_reset_snapshot"))
@@ -2850,6 +2858,11 @@ async def reset_cloud_store(request: Request, payload: Optional[SyncResetPayload
                     snap_row.version = max(1, _store_version - 1)
                     snap_row.updated_at = now_iso
                     snap_row.data = pre_reset_copy
+                if mode != "SANDBOX":
+                    try:
+                        await session.execute(delete(AuditLog))
+                    except Exception:
+                        pass
                 await session.commit()
         except Exception as exc:
             print(f"[Sync-Postgres] Pre-reset snapshot note: {exc}")

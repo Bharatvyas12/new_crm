@@ -94,9 +94,9 @@ export default function EmployeeLeavesPage() {
 
   const daysCount = calculateDays();
 
-  // Balances including pending hold preview
-  const casualBase = employee ? employee.casualLeaves ?? 12 : 12;
-  const sickBase = employee ? employee.sickLeaves ?? 8 : 8;
+  // Balances including pending hold preview (zero fallback when quota is unset/reset)
+  const casualBase = employee ? Number(employee.casualLeaves) || 0 : 0;
+  const sickBase = employee ? Number(employee.sickLeaves) || 0 : 0;
 
   const casualPending = myLeaves
     .filter((l) => l.status === "PENDING" && l.leaveType === "Casual Leave")
@@ -109,8 +109,8 @@ export default function EmployeeLeavesPage() {
   const sickAvailable = Math.max(0, sickBase - sickPending);
 
   const exceedsAvailableBalance =
-    (leaveType === "Casual Leave" && daysCount > casualAvailable) ||
-    (leaveType === "Sick Leave" && daysCount > sickAvailable);
+    (leaveType === "Casual Leave" && casualBase > 0 && daysCount > casualAvailable) ||
+    (leaveType === "Sick Leave" && sickBase > 0 && daysCount > sickAvailable);
 
   const filteredLeaves = useMemo(() => {
     if (statusFilter === "ALL") return myLeaves;

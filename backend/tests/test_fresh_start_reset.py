@@ -95,7 +95,7 @@ def test_fresh_start_reset_keeps_employees_without_salary_bank_and_blocks_stale_
     assert "E001" in data["activeSessions"]
     assert "E001::dev1" in sync._push_subscriptions
 
-    # Employees kept, but salary + bank/UPI cleared
+    # Employees kept, but salary + bank/UPI + leave defaults cleared
     e001 = next(e for e in data["employees"] if e["code"] == "E001")
     assert e001["name"] == "Bharat vyas"
     assert e001["initialPassword"] == "Emp@2026"
@@ -103,6 +103,13 @@ def test_fresh_start_reset_keeps_employees_without_salary_bank_and_blocks_stale_
     assert e001["bankAccount"] == ""
     assert e001["bankIfsc"] == ""
     assert e001["upiId"] == ""
+    assert e001["casualLeaves"] == 0
+    assert e001["sickLeaves"] == 0
+
+    # /sync/version exposes resetEpoch so polling clients detect resets even if version matches
+    ver_res = client.get("/api/v1/sync/version", headers={"X-Sync-Token": emp_token})
+    assert ver_res.status_code == 200
+    assert ver_res.json()["resetEpoch"] == epoch
 
     # All operational data cleared
     for key in ("orders", "tasks", "attendance", "advances", "ledger", "leaves", "complaints", "corrections", "deletedOrderIds"):
